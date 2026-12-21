@@ -28,6 +28,7 @@ import {
 } from '../data/officialAccounts';
 import { ImportLedgerModal } from './ImportLedgerModal';
 import { MonthlyAttachmentRevenueModal } from './MonthlyAttachmentRevenueModal';
+import { ThaiMonthCalendarPicker } from './ThaiMonthCalendarPicker';
 import {
   addDebtorAttachment,
   createDebtor,
@@ -55,7 +56,6 @@ import {
   formatFileSize,
   formatThaiDate,
   formatThaiMonth,
-  getAllYearMonthOptions,
   getTodayIsoDate,
   processAttachmentFile,
 } from '../utils/formatters';
@@ -154,13 +154,14 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
     }
   }, [openCreateSignal]);
 
-  const monthOptions = useMemo(() => {
-    return getAllYearMonthOptions(selectedMonth, [
-      ...debtors.map((d) => d.fiscalMonth),
-      ...payments.map((p) => p.fiscalMonth),
-      ...(monthFilter !== 'all' ? [monthFilter] : []),
-    ]);
-  }, [debtors, payments, selectedMonth, monthFilter]);
+  const activeMonths = useMemo(() => {
+    return Array.from(
+      new Set([
+        ...debtors.map((d) => d.fiscalMonth),
+        ...payments.map((p) => p.fiscalMonth),
+      ])
+    ).filter(Boolean);
+  }, [debtors, payments]);
 
   const chartOfAccounts = useMemo(() => {
     return computeChartOfAccounts({
@@ -904,25 +905,21 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
           </div>
 
           <div className="md:col-span-2">
-            <select
-              aria-label="เลือกเดือน"
+            <ThaiMonthCalendarPicker
               value={monthFilter}
-              onChange={(e) => {
-                const next = e.target.value;
+              onChange={(next) => {
                 setMonthFilter(next);
                 if (next !== 'all' && onSelectMonth) {
                   onSelectMonth(next);
                 }
               }}
-              className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-            >
-              <option value="all">ทุกเดือน (ทั้งปี)</option>
-              {monthOptions.map((m) => (
-                <option key={m} value={m}>
-                  {formatThaiMonth(m)}
-                </option>
-              ))}
-            </select>
+              allowAll
+              allLabel="ทุกเดือน / ทุก พ.ศ."
+              activeMonths={activeMonths}
+              ariaLabel="เลือกเดือนและ พ.ศ."
+              align="left"
+              fullWidth
+            />
           </div>
 
           <div className="md:col-span-3">

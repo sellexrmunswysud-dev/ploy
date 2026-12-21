@@ -21,12 +21,12 @@ import {
 import { listDebtorAttachments } from '../services/firestoreService';
 import { AttachmentRecord, DebtorRecord, PaymentRecord } from '../types';
 import { computeChartOfAccounts } from '../utils/chartOfAccounts';
+import { ThaiMonthCalendarPicker } from './ThaiMonthCalendarPicker';
 import {
   downloadCsv,
   formatCurrency,
   formatFileSize,
   formatThaiMonth,
-  getAllYearMonthOptions,
   getCurrentMonthEndLabel,
   getPrevMonthEndLabel,
 } from '../utils/formatters';
@@ -67,14 +67,14 @@ export const MonthlyAttachmentRevenueModal: React.FC<MonthlyAttachmentRevenueMod
     url: string;
   } | null>(null);
 
-  const monthOptions = useMemo(
-    () =>
-      getAllYearMonthOptions(selectedMonth, [
+  const activeMonths = useMemo(() => {
+    return Array.from(
+      new Set([
         ...debtors.map((d) => d.fiscalMonth),
         ...payments.map((p) => p.fiscalMonth),
-      ]),
-    [debtors, payments, selectedMonth]
-  );
+      ])
+    ).filter(Boolean);
+  }, [debtors, payments]);
 
   const monthRevenue = useMemo(
     () =>
@@ -194,26 +194,22 @@ export const MonthlyAttachmentRevenueModal: React.FC<MonthlyAttachmentRevenueMod
               ไฟล์แนบและสรุปรายได้ประจำเดือน · {formatThaiMonth(selectedMonth)}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              เลือกดูรายได้ลูกหนี้ ยอดรับชำระ ยอดคงเหลือ และไฟล์เอกสารแนบได้ครบทั้ง 12 เดือน
+              เลือกดูรายได้ลูกหนี้ ยอดรับชำระ ยอดคงเหลือ และไฟล์เอกสารแนบได้ทุกเดือนและทุก พ.ศ.
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
-            <select
-              aria-label="เลือกเดือนที่ต้องการดูรายได้และไฟล์แนบ"
+            <ThaiMonthCalendarPicker
               value={selectedMonth}
-              onChange={(e) => {
-                setSelectedMonth(e.target.value);
+              onChange={(next) => {
+                setSelectedMonth(next);
                 setPreviewItem(null);
               }}
-              className="px-3 py-1.5 text-sm font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-            >
-              {monthOptions.map((m) => (
-                <option key={m} value={m}>
-                  {formatThaiMonth(m)}
-                </option>
-              ))}
-            </select>
+              activeMonths={activeMonths}
+              ariaLabel="เลือกเดือนและ พ.ศ. ที่ต้องการดูรายได้และไฟล์แนบ"
+              align="right"
+              size="sm"
+            />
 
             <button
               type="button"

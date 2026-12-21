@@ -26,11 +26,11 @@ import {
   parseLedgerImportFile,
   PrintedTotals,
 } from '../utils/ledgerImport';
+import { ThaiMonthCalendarPicker } from './ThaiMonthCalendarPicker';
 import {
   formatCurrency,
   formatFileSize,
   formatThaiMonth,
-  getAllYearMonthOptions,
   getCurrentMonthEndLabel,
   getPrevMonthEndLabel,
   THAI_MONTHS,
@@ -106,14 +106,14 @@ export const ImportLedgerModal: React.FC<ImportLedgerModalProps> = ({
   onClose,
   onImported,
 }) => {
-  const monthOptions = useMemo(
-    () =>
-      getAllYearMonthOptions(defaultMonth, [
+  const activeMonths = useMemo(() => {
+    return Array.from(
+      new Set([
         ...existingDebtors.map((d) => d.fiscalMonth),
         ...existingPayments.map((p) => p.fiscalMonth),
-      ]),
-    [defaultMonth, existingDebtors, existingPayments]
-  );
+      ])
+    ).filter(Boolean);
+  }, [existingDebtors, existingPayments]);
 
   const [targetMonth, setTargetMonth] = useState<string>(defaultMonth);
   const [forceTargetMonth, setForceTargetMonth] = useState<boolean>(true);
@@ -543,19 +543,16 @@ export const ImportLedgerModal: React.FC<ImportLedgerModalProps> = ({
         <div className="mt-3.5 grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
           <div className="lg:col-span-3">
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              เดือนเป้าหมายสำหรับนำเข้า
+              เดือนและ พ.ศ. เป้าหมายสำหรับนำเข้า
             </label>
-            <select
+            <ThaiMonthCalendarPicker
               value={targetMonth}
-              onChange={(e) => handleChangeTargetMonth(e.target.value)}
-              className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-            >
-              {monthOptions.map((m) => (
-                <option key={m} value={m}>
-                  {formatThaiMonth(m)}
-                </option>
-              ))}
-            </select>
+              onChange={handleChangeTargetMonth}
+              activeMonths={activeMonths}
+              ariaLabel="เลือกเดือนและ พ.ศ. เป้าหมายสำหรับนำเข้า"
+              align="left"
+              fullWidth
+            />
           </div>
 
           <div className="lg:col-span-5 flex flex-col justify-center gap-1 text-xs">

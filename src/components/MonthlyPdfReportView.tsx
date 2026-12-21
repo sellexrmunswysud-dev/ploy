@@ -14,11 +14,11 @@ import {
   UserProfile,
 } from '../types';
 import { ChartCalculationMode, computeChartOfAccounts } from '../utils/chartOfAccounts';
+import { ThaiMonthCalendarPicker } from './ThaiMonthCalendarPicker';
 import {
   downloadCsv,
   formatCurrency,
   formatThaiMonth,
-  getAllYearMonthOptions,
   getCurrentMonthEndLabel,
   getPrevMonthEndLabel,
   getTodayIsoDate,
@@ -49,12 +49,14 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
   const [showSignatoryModal, setShowSignatoryModal] = useState(false);
   const [savingSignoff, setSavingSignoff] = useState(false);
 
-  const monthOptions = useMemo(() => {
-    return getAllYearMonthOptions(selectedMonth, [
-      ...debtors.map((d) => d.fiscalMonth),
-      ...payments.map((p) => p.fiscalMonth),
-    ]);
-  }, [debtors, payments, selectedMonth]);
+  const activeMonths = useMemo(() => {
+    return Array.from(
+      new Set([
+        ...debtors.map((d) => d.fiscalMonth),
+        ...payments.map((p) => p.fiscalMonth),
+      ])
+    ).filter(Boolean);
+  }, [debtors, payments]);
 
   const currentSignoff: ReportSignoff = useMemo(() => {
     const existing = signoffs[selectedMonth];
@@ -262,17 +264,13 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <select
+          <ThaiMonthCalendarPicker
             value={selectedMonth}
-            onChange={(e) => onSelectMonth(e.target.value)}
-            className="px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 dark:focus:ring-emerald-500"
-          >
-            {monthOptions.map((m) => (
-              <option key={m} value={m}>
-                {formatThaiMonth(m)}
-              </option>
-            ))}
-          </select>
+            onChange={onSelectMonth}
+            activeMonths={activeMonths}
+            ariaLabel="เลือกงวดเดือนและ พ.ศ. สำหรับรายงาน"
+            align="right"
+          />
 
           <select
             value={dataSourceMode}

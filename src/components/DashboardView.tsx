@@ -14,12 +14,12 @@ import {
   computeChartOfAccounts,
   getEffectiveDebtorNewAmount,
 } from '../utils/chartOfAccounts';
+import { ThaiMonthCalendarPicker } from './ThaiMonthCalendarPicker';
 import {
   downloadCsv,
   formatCurrency,
   formatThaiDate,
   formatThaiMonth,
-  getAllYearMonthOptions,
   getDaysOverdue,
   getTodayIsoDate,
 } from '../utils/formatters';
@@ -71,12 +71,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [hoveredSlice, setHoveredSlice] = useState<string | null>(null);
   const [showOverdueModal, setShowOverdueModal] = useState(false);
 
-  const monthOptions = useMemo(() => {
-    return getAllYearMonthOptions(selectedMonth, [
-      ...debtors.map((d) => d.fiscalMonth),
-      ...payments.map((p) => p.fiscalMonth),
-    ]);
-  }, [debtors, payments, selectedMonth]);
+  const activeMonths = useMemo(() => {
+    return Array.from(
+      new Set([
+        ...debtors.map((d) => d.fiscalMonth),
+        ...payments.map((p) => p.fiscalMonth),
+      ])
+    ).filter(Boolean);
+  }, [debtors, payments]);
 
   // 30+ Days Overdue Debtors List
   const overdue30List = useMemo(() => {
@@ -391,18 +393,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span className="font-mono-num font-bold">({overdue30List.length})</span>
           </button>
 
-          <select
-            aria-label="เลือกงวดเดือน"
+          <ThaiMonthCalendarPicker
             value={selectedMonth}
-            onChange={(e) => onSelectMonth(e.target.value)}
-            className="px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-          >
-            {monthOptions.map((m) => (
-              <option key={m} value={m}>
-                {formatThaiMonth(m)}
-              </option>
-            ))}
-          </select>
+            onChange={onSelectMonth}
+            activeMonths={activeMonths}
+            ariaLabel="เลือกงวดเดือนและ พ.ศ."
+            align="right"
+          />
 
           {permissions.canCreateDebtor && (
             <button
