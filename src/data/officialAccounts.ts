@@ -6,12 +6,6 @@ export const OFFICIAL_OCT69_PDF_URL =
   '/assets/aistudio/_____________________.xlsx_-__._.69_3e6de0c0.pdf';
 export const OFFICIAL_OCT69_PDF_NAME = 'สรุปทะเบียนคุมลูกหนี้.xlsx - ต.ค.69.pdf';
 
-export function resolvePublicAssetUrl(assetPath: string): string {
-  if (!assetPath.startsWith('/assets/')) return assetPath;
-  const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
-  return `${base}${assetPath}`;
-}
-
 export const ROLE_META: Record<
   UserRole,
   { labelTh: string; shortTh: string; descriptionTh: string }

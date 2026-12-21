@@ -22,7 +22,6 @@ import {
   OFFICIAL_OCT69_PDF_NAME,
   OFFICIAL_OCT69_PDF_URL,
   PAYMENT_METHODS,
-  resolvePublicAssetUrl,
 } from '../data/officialAccounts';
 import {
   addDebtorAttachment,
@@ -1387,7 +1386,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
                                 </button>
                               )}
                               <a
-                                href={resolvePublicAssetUrl(att.dataUrl)}
+                                href={att.dataUrl}
                                 download={att.fileName}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-md hover:bg-slate-200 dark:hover:bg-slate-700"
                               >
@@ -1432,13 +1431,13 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
                   </div>
                   {previewAtt.fileType.startsWith('image/') ? (
                     <img
-                      src={resolvePublicAssetUrl(previewAtt.dataUrl)}
+                      src={previewAtt.dataUrl}
                       alt={previewAtt.fileName}
                       className="max-h-80 mx-auto rounded border border-slate-200 dark:border-slate-800 object-contain bg-white"
                     />
                   ) : (
                     <iframe
-                      src={resolvePublicAssetUrl(previewAtt.dataUrl)}
+                      src={previewAtt.dataUrl}
                       title={previewAtt.fileName}
                       className="w-full h-80 rounded border border-slate-200 dark:border-slate-800 bg-white"
                     />
@@ -1496,7 +1495,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <a
-                  href={resolvePublicAssetUrl(OFFICIAL_OCT69_PDF_URL)}
+                  href={OFFICIAL_OCT69_PDF_URL}
                   download={OFFICIAL_OCT69_PDF_NAME}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
                 >
@@ -1514,7 +1513,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
             </div>
             <div className="mt-4 flex-1 min-h-[65vh]">
               <iframe
-                src={resolvePublicAssetUrl(OFFICIAL_OCT69_PDF_URL)}
+                src={OFFICIAL_OCT69_PDF_URL}
                 title={OFFICIAL_OCT69_PDF_NAME}
                 className="w-full h-full min-h-[65vh] rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
               />
