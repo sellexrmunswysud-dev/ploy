@@ -1,0 +1,299 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Hospital staff user account and role assignment",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "position": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "director", "insurance_head", "finance", "claim"] },
+        "status": { "type": "string", "enum": ["active", "pending", "suspended"] },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Admin pre-approved staff email invitation with assigned role",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "position": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "director", "insurance_head", "finance", "claim"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "displayName", "role", "createdBy", "createdAt", "updatedAt"]
+    },
+    "RolePermission": {
+      "title": "RolePermission",
+      "description": "Configurable capability permissions per hospital staff role",
+      "type": "object",
+      "properties": {
+        "roleId": { "type": "string", "enum": ["admin", "director", "insurance_head", "finance", "claim"] },
+        "labelTh": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "descriptionTh": { "type": "string", "maxLength": 300 },
+        "canViewDashboard": { "type": "boolean" },
+        "canCreateDebtor": { "type": "boolean" },
+        "canEditDebtor": { "type": "boolean" },
+        "canDeleteDebtor": { "type": "boolean" },
+        "canRecordPayment": { "type": "boolean" },
+        "canManageAttachments": { "type": "boolean" },
+        "canVerifyReport": { "type": "boolean" },
+        "canApproveReport": { "type": "boolean" },
+        "canExportReport": { "type": "boolean" },
+        "canManageUsers": { "type": "boolean" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roleId",
+        "labelTh",
+        "canViewDashboard",
+        "canCreateDebtor",
+        "canEditDebtor",
+        "canDeleteDebtor",
+        "canRecordPayment",
+        "canManageAttachments",
+        "canVerifyReport",
+        "canApproveReport",
+        "canExportReport",
+        "canManageUsers",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "AccountCode": {
+      "title": "AccountCode",
+      "description": "Official 52 hospital receivable account categories (1102050101 and 1102050102)",
+      "type": "object",
+      "properties": {
+        "seq": { "type": "number" },
+        "code": { "type": "string", "minLength": 10, "maxLength": 30 },
+        "groupCode": { "type": "string", "enum": ["1102050101", "1102050102"] },
+        "groupName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "openingBalance": { "type": "number" },
+        "defaultNote": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seq", "code", "groupCode", "groupName", "name", "openingBalance", "defaultNote", "updatedAt"]
+    },
+    "Debtor": {
+      "title": "Debtor",
+      "description": "Individual debtor ledger record for hospital revenue tracking",
+      "type": "object",
+      "properties": {
+        "docNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "recordDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "fiscalMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 7 },
+        "accountCode": { "type": "string", "minLength": 10, "maxLength": 30 },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "groupCode": { "type": "string", "enum": ["1102050101", "1102050102"] },
+        "debtorName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "hnOrRef": { "type": "string", "maxLength": 100 },
+        "amount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "balance": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "partial", "paid", "cancelled"] },
+        "dueDate": { "type": "string", "maxLength": 10 },
+        "note": { "type": "string", "maxLength": 300 },
+        "attachmentCount": { "type": "number" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "docNumber",
+        "recordDate",
+        "fiscalMonth",
+        "accountCode",
+        "accountName",
+        "groupCode",
+        "debtorName",
+        "hnOrRef",
+        "amount",
+        "paidAmount",
+        "balance",
+        "status",
+        "dueDate",
+        "note",
+        "attachmentCount",
+        "createdBy",
+        "createdByName",
+        "createdAt",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment receipt recorded against a debtor ledger entry",
+      "type": "object",
+      "properties": {
+        "debtorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docNumber": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "accountCode": { "type": "string", "minLength": 10, "maxLength": 30 },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "debtorName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "paymentDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "fiscalMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 7 },
+        "amount": { "type": "number" },
+        "receiptNumber": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "paymentMethod": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 300 },
+        "recordedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recordedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "debtorId",
+        "docNumber",
+        "accountCode",
+        "accountName",
+        "debtorName",
+        "paymentDate",
+        "fiscalMonth",
+        "amount",
+        "receiptNumber",
+        "paymentMethod",
+        "note",
+        "recordedBy",
+        "recordedByName",
+        "createdAt"
+      ]
+    },
+    "Attachment": {
+      "title": "Attachment",
+      "description": "Document attachment linked to a debtor ledger entry",
+      "type": "object",
+      "properties": {
+        "debtorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "fileType": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "fileSize": { "type": "number" },
+        "dataUrl": { "type": "string", "minLength": 1, "maxLength": 600000 },
+        "docType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 300 },
+        "uploadedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uploadedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "debtorId",
+        "fileName",
+        "fileType",
+        "fileSize",
+        "dataUrl",
+        "docType",
+        "note",
+        "uploadedBy",
+        "uploadedByName",
+        "createdAt"
+      ]
+    },
+    "ReportSignoff": {
+      "title": "ReportSignoff",
+      "description": "Monthly summary report verification and director sign-off record",
+      "type": "object",
+      "properties": {
+        "fiscalMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$", "maxLength": 7 },
+        "monthLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "reporterName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "reporterTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "verifierName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "verifierTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "verifierApproved": { "type": "boolean" },
+        "verifierUid": { "type": "string", "maxLength": 128 },
+        "verifierApprovedAt": { "type": "string", "maxLength": 40 },
+        "directorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "directorTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "directorSubtitle": { "type": "string", "maxLength": 150 },
+        "directorApproved": { "type": "boolean" },
+        "directorUid": { "type": "string", "maxLength": 128 },
+        "directorApprovedAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["draft", "verified", "approved"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "fiscalMonth",
+        "monthLabel",
+        "reporterName",
+        "reporterTitle",
+        "verifierName",
+        "verifierTitle",
+        "verifierApproved",
+        "verifierUid",
+        "verifierApprovedAt",
+        "directorName",
+        "directorTitle",
+        "directorSubtitle",
+        "directorApproved",
+        "directorUid",
+        "directorApprovedAt",
+        "status",
+        "updatedAt"
+      ]
+    },
+    "SystemSetting": {
+      "title": "SystemSetting",
+      "description": "System initialization sentinel and hospital metadata",
+      "type": "object",
+      "properties": {
+        "seeded": { "type": "boolean" },
+        "seededBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seededAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seeded", "seededBy", "seededAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Hospital staff user profiles with RBAC role and active status"
+    },
+    "/user_invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/UserInvite" },
+      "description": "Admin pre-approved staff invitations keyed by normalized email"
+    },
+    "/role_permissions/{roleId}": {
+      "schema": { "$ref": "#/entities/RolePermission" },
+      "description": "Permission flags for each of the 5 hospital roles"
+    },
+    "/account_codes/{accountId}": {
+      "schema": { "$ref": "#/entities/AccountCode" },
+      "description": "Master list of 52 debtor account categories matching the hospital monthly report"
+    },
+    "/debtors/{debtorId}": {
+      "schema": { "$ref": "#/entities/Debtor" },
+      "description": "Debtor ledger records with receivable amount, paid amount, and status"
+    },
+    "/debtors/{debtorId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/Attachment" },
+      "description": "File attachments belonging to a debtor ledger entry"
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Payment receipts linked to debtor records for daily and monthly revenue summaries"
+    },
+    "/report_signoffs/{monthKey}": {
+      "schema": { "$ref": "#/entities/ReportSignoff" },
+      "description": "Monthly report sign-off and signatory configuration per fiscal month"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSetting" },
+      "description": "System initialization sentinel document"
+    }
+  }
+}

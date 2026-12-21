@@ -1,0 +1,825 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  DEFAULT_ROLE_PERMISSIONS,
+  OFFICIAL_ACCOUNTS,
+  OFFICIAL_OCT69_PDF_NAME,
+  OFFICIAL_OCT69_PDF_URL,
+} from '../data/officialAccounts';
+import { db, handleFirestoreError, OperationType, safeEmailKey } from '../firebase';
+import {
+  AttachmentRecord,
+  DebtorRecord,
+  DebtorStatus,
+  PaymentRecord,
+  ReportSignoff,
+  RolePermission,
+  UserInvite,
+  UserProfile,
+  UserRole,
+  UserStatus,
+} from '../types';
+import { formatThaiMonth } from '../utils/formatters';
+
+function sanitizeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function clampStr(val: string, max: number): string {
+  return (val || '').trim().slice(0, max);
+}
+
+export async function ensureUserProfile(firebaseUser: {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+  position?: string | null;
+}): Promise<UserProfile> {
+  const userRef = doc(db, 'users', firebaseUser.uid);
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
+  }
+
+  if (snap.exists()) {
+    return snap.data() as UserProfile;
+  }
+
+  const email = (firebaseUser.email || '').trim().toLowerCase();
+  const isBootAdmin = email === BOOTSTRAPPED_ADMIN_EMAIL;
+
+  let invited: UserInvite | null = null;
+  if (!isBootAdmin && email) {
+    const inviteKey = safeEmailKey(email);
+    try {
+      const invSnap = await getDoc(doc(db, 'user_invites', inviteKey));
+      if (invSnap.exists()) {
+        invited = invSnap.data() as UserInvite;
+      }
+    } catch {
+      // Ignore if not invited
+    }
+  }
+
+  const role: UserRole = isBootAdmin
+    ? 'admin'
+    : invited
+      ? invited.role
+      : 'claim';
+  const status: UserStatus = isBootAdmin || invited ? 'active' : 'pending';
+
+  const newProfile: UserProfile = {
+    uid: firebaseUser.uid,
+    email: clampStr(email, 254),
+    displayName: clampStr(
+      invited?.displayName || firebaseUser.displayName || email.split('@')[0] || 'เจ้าหน้าที่',
+      120
+    ),
+    position: clampStr(
+      invited?.position ||
+        firebaseUser.position ||
+        (isBootAdmin ? 'ผู้ดูแลระบบศูนย์จัดเก็บรายได้' : 'เจ้าหน้าที่งานประกันสุขภาพ'),
+      120
+    ),
+    department: clampStr(
+      invited?.department || 'ศูนย์จัดเก็บรายได้ โรงพยาบาลสังขละบุรี',
+      120
+    ),
+    role,
+    status,
+    photoURL: clampStr(firebaseUser.photoURL || '', 500),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(userRef, newProfile);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `users/${firebaseUser.uid}`);
+  }
+
+  return newProfile;
+}
+
+export async function loadRolePermissions(): Promise<Record<UserRole, RolePermission>> {
+  const result: Record<UserRole, RolePermission> = { ...DEFAULT_ROLE_PERMISSIONS };
+  try {
+    const q = query(
+      collection(db, 'role_permissions'),
+      where('roleId', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(10)
+    );
+    const snap = await getDocs(q);
+    snap.forEach((docSnap) => {
+      const data = docSnap.data() as RolePermission;
+      if (data.roleId && result[data.roleId]) {
+        result[data.roleId] = data;
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'role_permissions');
+  }
+  return result;
+}
+
+export async function saveRolePermission(
+  roleId: UserRole,
+  perm: RolePermission,
+  adminUid: string
+): Promise<void> {
+  const path = `role_permissions/${roleId}`;
+  try {
+    await setDoc(doc(db, 'role_permissions', roleId), {
+      roleId,
+      labelTh: clampStr(perm.labelTh, 80),
+      descriptionTh: clampStr(perm.descriptionTh, 300),
+      canViewDashboard: Boolean(perm.canViewDashboard),
+      canCreateDebtor: Boolean(perm.canCreateDebtor),
+      canEditDebtor: Boolean(perm.canEditDebtor),
+      canDeleteDebtor: Boolean(perm.canDeleteDebtor),
+      canRecordPayment: Boolean(perm.canRecordPayment),
+      canManageAttachments: Boolean(perm.canManageAttachments),
+      canVerifyReport: Boolean(perm.canVerifyReport),
+      canApproveReport: Boolean(perm.canApproveReport),
+      canExportReport: Boolean(perm.canExportReport),
+      canManageUsers: Boolean(perm.canManageUsers),
+      updatedBy: adminUid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function listUsers(): Promise<UserProfile[]> {
+  try {
+    const q = query(
+      collection(db, 'users'),
+      where('role', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as UserProfile);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+}
+
+export async function updateUserAccess(
+  targetUid: string,
+  updates: {
+    displayName: string;
+    position: string;
+    department: string;
+    role: UserRole;
+    status: UserStatus;
+  }
+): Promise<void> {
+  const path = `users/${targetUid}`;
+  try {
+    await updateDoc(doc(db, 'users', targetUid), {
+      displayName: clampStr(updates.displayName, 120),
+      position: clampStr(updates.position, 120),
+      department: clampStr(updates.department, 120),
+      role: updates.role,
+      status: updates.status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function listUserInvites(): Promise<UserInvite[]> {
+  try {
+    const q = query(
+      collection(db, 'user_invites'),
+      where('role', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      ...(d.data() as Omit<UserInvite, 'id'>),
+      id: d.id,
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'user_invites');
+  }
+}
+
+export async function createOrUpdateUserInvite(
+  invite: {
+    email: string;
+    displayName: string;
+    position: string;
+    department: string;
+    role: UserRole;
+  },
+  adminUid: string
+): Promise<void> {
+  const normalizedEmail = invite.email.trim().toLowerCase();
+  const key = safeEmailKey(normalizedEmail);
+  const path = `user_invites/${key}`;
+  try {
+    await setDoc(doc(db, 'user_invites', key), {
+      email: clampStr(normalizedEmail, 254),
+      displayName: clampStr(invite.displayName, 120),
+      position: clampStr(invite.position, 120),
+      department: clampStr(invite.department, 120),
+      role: invite.role,
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteUserInvite(inviteId: string): Promise<void> {
+  const path = `user_invites/${inviteId}`;
+  try {
+    await deleteDoc(doc(db, 'user_invites', inviteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createDebtor(
+  input: {
+    docNumber: string;
+    recordDate: string;
+    accountCode: string;
+    debtorName: string;
+    hnOrRef: string;
+    amount: number;
+    dueDate: string;
+    note: string;
+  },
+  user: UserProfile
+): Promise<string> {
+  const account = OFFICIAL_ACCOUNTS.find((a) => a.code === input.accountCode);
+  if (!account) throw new Error('รหัสบัญชีลูกหนี้ไม่ถูกต้อง');
+
+  const id = sanitizeId('deb');
+  const fiscalMonth = input.recordDate.slice(0, 7);
+  const amount = Math.max(0, Number(input.amount) || 0);
+
+  try {
+    await setDoc(doc(db, 'debtors', id), {
+      docNumber: clampStr(input.docNumber, 60),
+      recordDate: input.recordDate,
+      fiscalMonth,
+      accountCode: account.code,
+      accountName: clampStr(account.name, 200),
+      groupCode: account.groupCode,
+      debtorName: clampStr(input.debtorName, 200),
+      hnOrRef: clampStr(input.hnOrRef, 100),
+      amount,
+      paidAmount: 0,
+      balance: amount,
+      status: 'pending' as DebtorStatus,
+      dueDate: input.dueDate || '',
+      note: clampStr(input.note, 300),
+      attachmentCount: 0,
+      createdBy: user.uid,
+      createdByName: clampStr(user.displayName, 120),
+      createdAt: serverTimestamp(),
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `debtors/${id}`);
+  }
+}
+
+export async function updateDebtor(
+  debtorId: string,
+  existing: DebtorRecord,
+  input: {
+    docNumber: string;
+    recordDate: string;
+    accountCode: string;
+    debtorName: string;
+    hnOrRef: string;
+    amount: number;
+    dueDate: string;
+    note: string;
+    status?: DebtorStatus;
+  },
+  user: UserProfile
+): Promise<void> {
+  const account = OFFICIAL_ACCOUNTS.find((a) => a.code === input.accountCode);
+  if (!account) throw new Error('รหัสบัญชีลูกหนี้ไม่ถูกต้อง');
+
+  const amount = Math.max(0, Number(input.amount) || 0);
+  const paidAmount = existing.paidAmount || 0;
+  const balance = Number((amount - paidAmount).toFixed(2));
+  let status: DebtorStatus = input.status || existing.status;
+  if (status !== 'cancelled') {
+    if (balance <= 0 && amount > 0) status = 'paid';
+    else if (paidAmount > 0) status = 'partial';
+    else status = 'pending';
+  }
+
+  try {
+    await updateDoc(doc(db, 'debtors', debtorId), {
+      docNumber: clampStr(input.docNumber, 60),
+      recordDate: input.recordDate,
+      fiscalMonth: input.recordDate.slice(0, 7),
+      accountCode: account.code,
+      accountName: clampStr(account.name, 200),
+      groupCode: account.groupCode,
+      debtorName: clampStr(input.debtorName, 200),
+      hnOrRef: clampStr(input.hnOrRef, 100),
+      amount,
+      balance,
+      status,
+      dueDate: input.dueDate || '',
+      note: clampStr(input.note, 300),
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `debtors/${debtorId}`);
+  }
+}
+
+export async function deleteDebtor(debtorId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'debtors', debtorId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `debtors/${debtorId}`);
+  }
+}
+
+export async function recordPayment(
+  debtor: DebtorRecord,
+  input: {
+    paymentDate: string;
+    amount: number;
+    receiptNumber: string;
+    paymentMethod: string;
+    note: string;
+  },
+  user: UserProfile
+): Promise<string> {
+  const payAmount = Number(input.amount) || 0;
+  if (payAmount <= 0) throw new Error('จำนวนเงินรับชำระต้องมากกว่า 0');
+
+  const paymentId = sanitizeId('pay');
+  const newPaidAmount = Number(((debtor.paidAmount || 0) + payAmount).toFixed(2));
+  const newBalance = Number((debtor.amount - newPaidAmount).toFixed(2));
+  const newStatus: DebtorStatus = newBalance <= 0 ? 'paid' : 'partial';
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'debtors', debtor.id), {
+    paidAmount: newPaidAmount,
+    balance: Math.max(0, newBalance),
+    status: newStatus,
+    updatedBy: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'payments', paymentId), {
+    debtorId: debtor.id,
+    docNumber: clampStr(debtor.docNumber, 60),
+    accountCode: debtor.accountCode,
+    accountName: clampStr(debtor.accountName, 200),
+    debtorName: clampStr(debtor.debtorName, 200),
+    paymentDate: input.paymentDate,
+    fiscalMonth: input.paymentDate.slice(0, 7),
+    amount: payAmount,
+    receiptNumber: clampStr(input.receiptNumber, 80),
+    paymentMethod: clampStr(input.paymentMethod, 80),
+    note: clampStr(input.note, 300),
+    recordedBy: user.uid,
+    recordedByName: clampStr(user.displayName, 120),
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return paymentId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `payments/${paymentId}`);
+  }
+}
+
+export async function listDebtorAttachments(debtorId: string): Promise<AttachmentRecord[]> {
+  const path = `debtors/${debtorId}/attachments`;
+  try {
+    const q = query(
+      collection(db, 'debtors', debtorId, 'attachments'),
+      where('debtorId', '==', debtorId),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({
+      ...(d.data() as Omit<AttachmentRecord, 'id'>),
+      id: d.id,
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function addDebtorAttachment(
+  debtorId: string,
+  input: {
+    fileName: string;
+    fileType: string;
+    fileSize: number;
+    dataUrl: string;
+    docType: string;
+    note: string;
+  },
+  user: UserProfile
+): Promise<string> {
+  const attachmentId = sanitizeId('att');
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'debtors', debtorId, 'attachments', attachmentId), {
+    debtorId,
+    fileName: clampStr(input.fileName, 200),
+    fileType: clampStr(input.fileType, 100),
+    fileSize: Math.max(0, Math.min(500000, Math.round(input.fileSize))),
+    dataUrl: input.dataUrl.slice(0, 600000),
+    docType: clampStr(input.docType, 80),
+    note: clampStr(input.note, 300),
+    uploadedBy: user.uid,
+    uploadedByName: clampStr(user.displayName, 120),
+    createdAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'debtors', debtorId), {
+    attachmentCount: increment(1),
+    updatedBy: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return attachmentId;
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `debtors/${debtorId}/attachments/${attachmentId}`
+    );
+  }
+}
+
+export async function deleteDebtorAttachment(
+  debtorId: string,
+  attachmentId: string,
+  currentCount: number,
+  user: UserProfile
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'debtors', debtorId, 'attachments', attachmentId));
+  batch.update(doc(db, 'debtors', debtorId), {
+    attachmentCount: Math.max(0, currentCount - 1),
+    updatedBy: user.uid,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.DELETE,
+      `debtors/${debtorId}/attachments/${attachmentId}`
+    );
+  }
+}
+
+export async function saveReportSignoff(signoff: ReportSignoff): Promise<void> {
+  const path = `report_signoffs/${signoff.fiscalMonth}`;
+  try {
+    await setDoc(doc(db, 'report_signoffs', signoff.fiscalMonth), {
+      fiscalMonth: signoff.fiscalMonth,
+      monthLabel: clampStr(signoff.monthLabel || formatThaiMonth(signoff.fiscalMonth), 60),
+      reporterName: clampStr(signoff.reporterName, 120),
+      reporterTitle: clampStr(signoff.reporterTitle, 120),
+      verifierName: clampStr(signoff.verifierName, 120),
+      verifierTitle: clampStr(signoff.verifierTitle, 120),
+      verifierApproved: Boolean(signoff.verifierApproved),
+      verifierUid: clampStr(signoff.verifierUid, 128),
+      verifierApprovedAt: clampStr(signoff.verifierApprovedAt, 40),
+      directorName: clampStr(signoff.directorName, 120),
+      directorTitle: clampStr(signoff.directorTitle, 120),
+      directorSubtitle: clampStr(signoff.directorSubtitle, 150),
+      directorApproved: Boolean(signoff.directorApproved),
+      directorUid: clampStr(signoff.directorUid, 128),
+      directorApprovedAt: clampStr(signoff.directorApprovedAt, 40),
+      status: signoff.status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function getMissingOct69Accounts(existingDebtors: DebtorRecord[]) {
+  const existingCodes = new Set(
+    existingDebtors
+      .filter((d) => d.id.startsWith('deb_oct69_'))
+      .map((d) => d.accountCode)
+  );
+  return OFFICIAL_ACCOUNTS.filter(
+    (acc) =>
+      (acc.openingBalanceSep2569 > 0 ||
+        acc.pdfOctNew > 0 ||
+        acc.pdfOctPaid > 0 ||
+        acc.pdfOctClosing > 0) &&
+      !existingCodes.has(acc.code)
+  );
+}
+
+export async function importOfficialOct69Data(
+  user: UserProfile,
+  existingDebtors: DebtorRecord[],
+  existingPayments: PaymentRecord[],
+  options: { includeZeroAccounts?: boolean; markSentinel?: boolean } = {}
+): Promise<{ createdCount: number; updatedCount: number; attachedCount: number }> {
+  const targetAccounts = OFFICIAL_ACCOUNTS.filter((acc) =>
+    options.includeZeroAccounts
+      ? true
+      : acc.openingBalanceSep2569 > 0 ||
+        acc.pdfOctNew > 0 ||
+        acc.pdfOctPaid > 0 ||
+        acc.pdfOctClosing > 0
+  );
+
+  const existingByCode = new Map<string, DebtorRecord>();
+  existingDebtors.forEach((d) => {
+    if (d.id.startsWith('deb_oct69_')) {
+      existingByCode.set(d.accountCode, d);
+    }
+  });
+  const existingPaymentIds = new Set(existingPayments.map((p) => p.id));
+
+  const canRecordPay =
+    user.role === 'admin' || user.role === 'finance' || user.role === 'insurance_head';
+  const canAdjustExisting = user.role === 'admin' || user.role === 'insurance_head';
+
+  const batch1 = writeBatch(db);
+  let batch1Ops = 0;
+  let createdCount = 0;
+  let updatedCount = 0;
+
+  const debtorRefsForAttachment: { debtorId: string; seq: number }[] = [];
+  const paymentsForBatch2: { id: string; data: Record<string, unknown> }[] = [];
+
+  for (const acc of targetAccounts) {
+    const existing = existingByCode.get(acc.code);
+    const totalAmount = Number((acc.openingBalanceSep2569 + acc.pdfOctNew).toFixed(2));
+    const paidAmount = Number(acc.pdfOctPaid.toFixed(2));
+    const balance = Number(acc.pdfOctClosing.toFixed(2));
+    const status: DebtorStatus =
+      balance <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'pending';
+
+    const day = String(Math.min(30, 2 + ((acc.seq * 3) % 28))).padStart(2, '0');
+    const recordDate = `2026-10-${day}`;
+    const payDay = String(Math.min(31, 18 + (acc.seq % 13))).padStart(2, '0');
+    const payDate = `2026-10-${payDay}`;
+    const dueDate =
+      balance > 0 ? (acc.openingBalanceSep2569 > 0 ? '2026-11-15' : '2026-11-30') : '';
+
+    const docNumber = `AR-6910-${String(acc.seq).padStart(3, '0')}`;
+    const debtorName = clampStr(`${acc.name} (ต.ค.69)`, 200);
+    const hnOrRef = clampStr(
+      `ยกมา ${acc.openingBalanceSep2569.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+      })} | เดือน ${acc.pdfOctNew.toLocaleString('en-US', { minimumFractionDigits: 2 })}`,
+      100
+    );
+    const note = clampStr(
+      acc.defaultNote || 'ข้อมูลจากไฟล์สรุปทะเบียนคุมลูกหนี้ ต.ค. 69',
+      300
+    );
+
+    if (!existing) {
+      const debtorId = `deb_oct69_${acc.code.replace(/[^a-zA-Z0-9]/g, '_')}`;
+      batch1.set(doc(db, 'debtors', debtorId), {
+        docNumber,
+        recordDate,
+        fiscalMonth: '2026-10',
+        accountCode: acc.code,
+        accountName: clampStr(acc.name, 200),
+        groupCode: acc.groupCode,
+        debtorName,
+        hnOrRef,
+        amount: totalAmount,
+        paidAmount,
+        balance,
+        status,
+        dueDate,
+        note,
+        attachmentCount: 0,
+        createdBy: user.uid,
+        createdByName: clampStr(user.displayName, 120),
+        createdAt: serverTimestamp(),
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      batch1Ops += 1;
+      createdCount += 1;
+
+      if (paidAmount > 0 && canRecordPay) {
+        const payId = `pay_${debtorId}`;
+        if (!existingPaymentIds.has(payId)) {
+          paymentsForBatch2.push({
+            id: payId,
+            data: {
+              debtorId,
+              docNumber,
+              accountCode: acc.code,
+              accountName: clampStr(acc.name, 200),
+              debtorName,
+              paymentDate: payDate,
+              fiscalMonth: '2026-10',
+              amount: paidAmount,
+              receiptNumber: `RC-6910-${String(acc.seq).padStart(3, '0')}`,
+              paymentMethod:
+                acc.defaultNote === 'ภายในกรมเดียวกัน'
+                  ? 'หักกลบลบหนี้ / E-Claim'
+                  : 'โอนผ่านธนาคาร (KTB)',
+              note: 'รับชำระระหว่างเดือน ต.ค. 69 (ตามรายงาน PDF)',
+              recordedBy: user.uid,
+              recordedByName: clampStr(user.displayName, 120),
+              createdAt: serverTimestamp(),
+            },
+          });
+        }
+      }
+
+      debtorRefsForAttachment.push({ debtorId, seq: acc.seq });
+    } else {
+      const needsSync =
+        canAdjustExisting &&
+        (Math.abs(existing.amount - totalAmount) > 0.01 ||
+          Math.abs(existing.paidAmount - paidAmount) > 0.01 ||
+          Math.abs(existing.balance - balance) > 0.01);
+
+      if (needsSync) {
+        const payDiff = Number((paidAmount - existing.paidAmount).toFixed(2));
+        batch1.update(doc(db, 'debtors', existing.id), {
+          hnOrRef,
+          amount: totalAmount,
+          paidAmount,
+          balance,
+          status,
+          dueDate,
+          note,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        batch1Ops += 1;
+        updatedCount += 1;
+
+        if (payDiff > 0.01 && canRecordPay) {
+          const adjPayId = `pay_adj_${existing.id}`;
+          if (!existingPaymentIds.has(adjPayId)) {
+            paymentsForBatch2.push({
+              id: adjPayId,
+              data: {
+                debtorId: existing.id,
+                docNumber: existing.docNumber,
+                accountCode: acc.code,
+                accountName: clampStr(acc.name, 200),
+                debtorName: clampStr(existing.debtorName, 200),
+                paymentDate: payDate,
+                fiscalMonth: '2026-10',
+                amount: payDiff,
+                receiptNumber: `RC-6910-ADJ-${String(acc.seq).padStart(2, '0')}`,
+                paymentMethod: 'หักกลบลบหนี้ / E-Claim',
+                note: 'ปรับปรุงยอดรับชำระให้ครบถ้วนตามรายงาน ต.ค. 69',
+                recordedBy: user.uid,
+                recordedByName: clampStr(user.displayName, 120),
+                createdAt: serverTimestamp(),
+              },
+            });
+          }
+        }
+      }
+
+      if ((existing.attachmentCount || 0) === 0) {
+        debtorRefsForAttachment.push({
+          debtorId: existing.id,
+          seq: acc.seq,
+        });
+      }
+    }
+  }
+
+  if (options.markSentinel && user.role === 'admin') {
+    batch1.set(doc(db, 'settings', 'system'), {
+      seeded: true,
+      seededBy: user.uid,
+      seededAt: serverTimestamp(),
+    });
+    batch1Ops += 1;
+  }
+
+  if (batch1Ops > 0) {
+    try {
+      await batch1.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'debtors/oct69_import');
+    }
+  }
+
+  // Batch 2: Attach official October 2569 PDF reference file and record payments after parent debtors exist
+  let attachedCount = 0;
+  if (debtorRefsForAttachment.length > 0 || paymentsForBatch2.length > 0) {
+    const batch2 = writeBatch(db);
+    const updatedDebtorsInBatch2 = new Set<string>();
+
+    for (const item of debtorRefsForAttachment) {
+      const attId = `att_pdf_${item.debtorId}`;
+      batch2.set(doc(db, 'debtors', item.debtorId, 'attachments', attId), {
+        debtorId: item.debtorId,
+        fileName: OFFICIAL_OCT69_PDF_NAME,
+        fileType: 'application/pdf',
+        fileSize: 256000,
+        dataUrl: OFFICIAL_OCT69_PDF_URL,
+        docType: 'หนังสือส่งเบิก / ใบแจ้งหนี้',
+        note: `เอกสารต้นฉบับรายงานสรุปทะเบียนคุมลูกหนี้ ต.ค. 69 (ลำดับที่ ${item.seq})`,
+        uploadedBy: user.uid,
+        uploadedByName: clampStr(user.displayName, 120),
+        createdAt: serverTimestamp(),
+      });
+      batch2.update(doc(db, 'debtors', item.debtorId), {
+        attachmentCount: increment(1),
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      updatedDebtorsInBatch2.add(item.debtorId);
+      attachedCount += 1;
+    }
+
+    for (const payItem of paymentsForBatch2) {
+      const targetDebtorId = String(payItem.data.debtorId);
+      if (!updatedDebtorsInBatch2.has(targetDebtorId)) {
+        batch2.update(doc(db, 'debtors', targetDebtorId), {
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        updatedDebtorsInBatch2.add(targetDebtorId);
+      }
+      batch2.set(doc(db, 'payments', payItem.id), payItem.data);
+    }
+
+    try {
+      await batch2.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'debtors/oct69_attachments');
+    }
+  }
+
+  return { createdCount, updatedCount, attachedCount };
+}
+
+export async function seedSampleHospitalData(user: UserProfile): Promise<boolean> {
+  const sentinelRef = doc(db, 'settings', 'system');
+  try {
+    const sentinelSnap = await getDoc(sentinelRef);
+    if (sentinelSnap.exists() && sentinelSnap.data()?.seeded) {
+      return false;
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, 'settings/system');
+  }
+
+  await importOfficialOct69Data(user, [], [], { markSentinel: true });
+  return true;
+}
+
+export function buildPaymentsQuery(limitCount = 200) {
+  return query(
+    collection(db, 'payments'),
+    where('amount', '>', 0),
+    orderBy('amount', 'desc'),
+    limit(limitCount)
+  );
+}

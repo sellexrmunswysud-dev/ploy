@@ -1,0 +1,569 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Security & Validation Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'sellexrmunswysud@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveStaff() {
+      return isVerified() && userDocExists() && getUserData().status == 'active';
+    }
+
+    function userRole() {
+      return getUserData().role;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isActiveStaff() && userRole() == 'admin');
+    }
+
+    function isDirector() {
+      return isActiveStaff() && userRole() == 'director';
+    }
+
+    function isInsuranceHead() {
+      return isActiveStaff() && userRole() == 'insurance_head';
+    }
+
+    function isFinance() {
+      return isActiveStaff() && userRole() == 'finance';
+    }
+
+    function isClaim() {
+      return isActiveStaff() && userRole() == 'claim';
+    }
+
+    function canManageDebtors() {
+      return isAdmin() || isInsuranceHead() || isClaim() || isFinance();
+    }
+
+    function canRecordPayments() {
+      return isAdmin() || isFinance() || isInsuranceHead();
+    }
+
+    function safeEmailKey() {
+      return request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function hasInvite() {
+      return exists(/databases/$(database)/documents/user_invites/$(safeEmailKey()));
+    }
+
+    function getInvite() {
+      return get(/databases/$(database)/documents/user_invites/$(safeEmailKey())).data;
+    }
+
+    function isValidRole(role) {
+      return role in ['admin', 'director', 'insurance_head', 'finance', 'claim'];
+    }
+
+    function isValidUserStatus(status) {
+      return status in ['active', 'pending', 'suspended'];
+    }
+
+    function isValidGroupCode(code) {
+      return code in ['1102050101', '1102050102'];
+    }
+
+    function isValidDebtorStatus(status) {
+      return status in ['pending', 'partial', 'paid', 'cancelled'];
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidMonthStr(m) {
+      return m is string && m.size() == 7 && m.matches('^\\d{4}-\\d{2}$');
+    }
+
+    // 3. Entity Validation Helpers (Blueprint Synchronicity)
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'position', 'department', 'role', 'status', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'position', 'department', 'role', 'status', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.position is string && data.position.size() <= 120
+        && data.department is string && data.department.size() <= 120
+        && isValidRole(data.role)
+        && isValidUserStatus(data.status)
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'position', 'department', 'role', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'position', 'department', 'role', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.position is string && data.position.size() <= 120
+        && data.department is string && data.department.size() <= 120
+        && isValidRole(data.role)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRolePermission(data) {
+      return data.keys().hasAll([
+          'roleId', 'labelTh', 'descriptionTh', 'canViewDashboard', 'canCreateDebtor',
+          'canEditDebtor', 'canDeleteDebtor', 'canRecordPayment', 'canManageAttachments',
+          'canVerifyReport', 'canApproveReport', 'canExportReport', 'canManageUsers',
+          'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roleId', 'labelTh', 'descriptionTh', 'canViewDashboard', 'canCreateDebtor',
+          'canEditDebtor', 'canDeleteDebtor', 'canRecordPayment', 'canManageAttachments',
+          'canVerifyReport', 'canApproveReport', 'canExportReport', 'canManageUsers',
+          'updatedBy', 'updatedAt'
+        ])
+        && isValidRole(data.roleId)
+        && data.labelTh is string && data.labelTh.size() >= 1 && data.labelTh.size() <= 80
+        && data.descriptionTh is string && data.descriptionTh.size() <= 300
+        && data.canViewDashboard is bool
+        && data.canCreateDebtor is bool
+        && data.canEditDebtor is bool
+        && data.canDeleteDebtor is bool
+        && data.canRecordPayment is bool
+        && data.canManageAttachments is bool
+        && data.canVerifyReport is bool
+        && data.canApproveReport is bool
+        && data.canExportReport is bool
+        && data.canManageUsers is bool
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountCode(data) {
+      return data.keys().hasAll(['seq', 'code', 'groupCode', 'groupName', 'name', 'openingBalance', 'defaultNote', 'updatedAt'])
+        && data.keys().hasOnly(['seq', 'code', 'groupCode', 'groupName', 'name', 'openingBalance', 'defaultNote', 'updatedAt'])
+        && data.seq is number && data.seq >= 1 && data.seq <= 999
+        && data.code is string && data.code.size() >= 10 && data.code.size() <= 30
+        && isValidGroupCode(data.groupCode)
+        && data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 120
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.openingBalance is number && data.openingBalance >= 0
+        && data.defaultNote is string && data.defaultNote.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDebtor(data) {
+      return data.keys().hasAll([
+          'docNumber', 'recordDate', 'fiscalMonth', 'accountCode', 'accountName',
+          'groupCode', 'debtorName', 'hnOrRef', 'amount', 'paidAmount', 'balance',
+          'status', 'dueDate', 'note', 'attachmentCount', 'createdBy', 'createdByName',
+          'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docNumber', 'recordDate', 'fiscalMonth', 'accountCode', 'accountName',
+          'groupCode', 'debtorName', 'hnOrRef', 'amount', 'paidAmount', 'balance',
+          'status', 'dueDate', 'note', 'attachmentCount', 'createdBy', 'createdByName',
+          'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.docNumber is string && data.docNumber.size() >= 1 && data.docNumber.size() <= 60
+        && isValidDateStr(data.recordDate)
+        && isValidMonthStr(data.fiscalMonth)
+        && data.accountCode is string && data.accountCode.size() >= 10 && data.accountCode.size() <= 30
+        && data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 200
+        && isValidGroupCode(data.groupCode)
+        && data.debtorName is string && data.debtorName.size() >= 1 && data.debtorName.size() <= 200
+        && data.hnOrRef is string && data.hnOrRef.size() <= 100
+        && data.amount is number && data.amount >= 0
+        && data.paidAmount is number && data.paidAmount >= 0
+        && data.balance is number
+        && isValidDebtorStatus(data.status)
+        && data.dueDate is string && (data.dueDate.size() == 0 || isValidDateStr(data.dueDate))
+        && data.note is string && data.note.size() <= 300
+        && data.attachmentCount is number && data.attachmentCount >= 0 && data.attachmentCount <= 50
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+          'debtorId', 'docNumber', 'accountCode', 'accountName', 'debtorName',
+          'paymentDate', 'fiscalMonth', 'amount', 'receiptNumber', 'paymentMethod',
+          'note', 'recordedBy', 'recordedByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'debtorId', 'docNumber', 'accountCode', 'accountName', 'debtorName',
+          'paymentDate', 'fiscalMonth', 'amount', 'receiptNumber', 'paymentMethod',
+          'note', 'recordedBy', 'recordedByName', 'createdAt'
+        ])
+        && isValidId(data.debtorId)
+        && data.docNumber is string && data.docNumber.size() >= 1 && data.docNumber.size() <= 60
+        && data.accountCode is string && data.accountCode.size() >= 10 && data.accountCode.size() <= 30
+        && data.accountName is string && data.accountName.size() >= 1 && data.accountName.size() <= 200
+        && data.debtorName is string && data.debtorName.size() >= 1 && data.debtorName.size() <= 200
+        && isValidDateStr(data.paymentDate)
+        && isValidMonthStr(data.fiscalMonth)
+        && data.amount is number && data.amount > 0
+        && data.receiptNumber is string && data.receiptNumber.size() >= 1 && data.receiptNumber.size() <= 80
+        && data.paymentMethod is string && data.paymentMethod.size() >= 1 && data.paymentMethod.size() <= 80
+        && data.note is string && data.note.size() <= 300
+        && isValidId(data.recordedBy)
+        && data.recordedByName is string && data.recordedByName.size() >= 1 && data.recordedByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAttachment(data) {
+      return data.keys().hasAll([
+          'debtorId', 'fileName', 'fileType', 'fileSize', 'dataUrl',
+          'docType', 'note', 'uploadedBy', 'uploadedByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'debtorId', 'fileName', 'fileType', 'fileSize', 'dataUrl',
+          'docType', 'note', 'uploadedBy', 'uploadedByName', 'createdAt'
+        ])
+        && isValidId(data.debtorId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.fileType is string && data.fileType.size() >= 1 && data.fileType.size() <= 100
+        && data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 500000
+        && data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 600000
+        && data.docType is string && data.docType.size() >= 1 && data.docType.size() <= 80
+        && data.note is string && data.note.size() <= 300
+        && isValidId(data.uploadedBy)
+        && data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReportSignoff(data) {
+      return data.keys().hasAll([
+          'fiscalMonth', 'monthLabel', 'reporterName', 'reporterTitle',
+          'verifierName', 'verifierTitle', 'verifierApproved', 'verifierUid', 'verifierApprovedAt',
+          'directorName', 'directorTitle', 'directorSubtitle', 'directorApproved', 'directorUid', 'directorApprovedAt',
+          'status', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'fiscalMonth', 'monthLabel', 'reporterName', 'reporterTitle',
+          'verifierName', 'verifierTitle', 'verifierApproved', 'verifierUid', 'verifierApprovedAt',
+          'directorName', 'directorTitle', 'directorSubtitle', 'directorApproved', 'directorUid', 'directorApprovedAt',
+          'status', 'updatedAt'
+        ])
+        && isValidMonthStr(data.fiscalMonth)
+        && data.monthLabel is string && data.monthLabel.size() >= 1 && data.monthLabel.size() <= 60
+        && data.reporterName is string && data.reporterName.size() >= 1 && data.reporterName.size() <= 120
+        && data.reporterTitle is string && data.reporterTitle.size() >= 1 && data.reporterTitle.size() <= 120
+        && data.verifierName is string && data.verifierName.size() >= 1 && data.verifierName.size() <= 120
+        && data.verifierTitle is string && data.verifierTitle.size() >= 1 && data.verifierTitle.size() <= 120
+        && data.verifierApproved is bool
+        && data.verifierUid is string && data.verifierUid.size() <= 128
+        && data.verifierApprovedAt is string && data.verifierApprovedAt.size() <= 40
+        && data.directorName is string && data.directorName.size() >= 1 && data.directorName.size() <= 120
+        && data.directorTitle is string && data.directorTitle.size() >= 1 && data.directorTitle.size() <= 120
+        && data.directorSubtitle is string && data.directorSubtitle.size() <= 150
+        && data.directorApproved is bool
+        && data.directorUid is string && data.directorUid.size() <= 128
+        && data.directorApprovedAt is string && data.directorApprovedAt.size() <= 40
+        && data.status in ['draft', 'verified', 'approved']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemSetting(data) {
+      return data.keys().hasAll(['seeded', 'seededBy', 'seededAt'])
+        && data.keys().hasOnly(['seeded', 'seededBy', 'seededAt'])
+        && data.seeded is bool
+        && isValidId(data.seededBy)
+        && data.seededAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Users (PII isolated: owner or admin only)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && isValidRole(resource.data.role);
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().email == request.auth.token.email
+            && (
+              (isBootstrappedAdmin() && incoming().role == 'admin' && incoming().status == 'active')
+              || (!isBootstrappedAdmin() && hasInvite() && incoming().role == getInvite().role && incoming().status == 'active')
+              || (!isBootstrappedAdmin() && !hasInvite() && incoming().role == 'claim' && incoming().status == 'pending')
+            )
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'position', 'department', 'role', 'status', 'photoURL', 'updatedAt']))
+          || (isOwner(userId)
+              && incoming().role == existing().role
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'position', 'department', 'photoURL', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    // Admin Staff Invites
+    match /user_invites/{inviteId} {
+      allow get: if isVerified() && isValidId(inviteId) && (isAdmin() || (resource != null && resource.data.email == request.auth.token.email));
+      allow list: if isAdmin() && isValidRole(resource.data.role);
+      allow create: if isValidId(inviteId)
+        && isAdmin()
+        && isValidUserInvite(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(inviteId)
+        && isAdmin()
+        && isValidUserInvite(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'position', 'department', 'role', 'updatedAt']);
+      allow delete: if isValidId(inviteId) && isAdmin();
+    }
+
+    // Role Permissions Matrix
+    match /role_permissions/{roleId} {
+      allow get: if isValidId(roleId) && isActiveStaff();
+      allow list: if isActiveStaff() && isValidRole(resource.data.roleId);
+      allow create: if isValidId(roleId)
+        && isAdmin()
+        && isValidRolePermission(incoming())
+        && incoming().roleId == roleId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(roleId)
+        && isAdmin()
+        && isValidRolePermission(incoming())
+        && incoming().roleId == existing().roleId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'labelTh', 'descriptionTh', 'canViewDashboard', 'canCreateDebtor',
+          'canEditDebtor', 'canDeleteDebtor', 'canRecordPayment', 'canManageAttachments',
+          'canVerifyReport', 'canApproveReport', 'canExportReport', 'canManageUsers',
+          'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 52 Official Debtor Account Codes
+    match /account_codes/{accountId} {
+      allow get: if isValidId(accountId) && isActiveStaff();
+      allow list: if isActiveStaff() && isValidGroupCode(resource.data.groupCode);
+      allow create: if isValidId(accountId)
+        && (isAdmin() || isInsuranceHead())
+        && isValidAccountCode(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId)
+        && (isAdmin() || isInsuranceHead())
+        && isValidAccountCode(incoming())
+        && incoming().code == existing().code
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['seq', 'groupCode', 'groupName', 'name', 'openingBalance', 'defaultNote', 'updatedAt']);
+      allow delete: if isValidId(accountId) && isAdmin();
+    }
+
+    // Debtor Ledger Records
+    match /debtors/{debtorId} {
+      allow get: if isValidId(debtorId) && isActiveStaff();
+      allow list: if isActiveStaff() && isValidGroupCode(resource.data.groupCode);
+
+      allow create: if isValidId(debtorId)
+        && canManageDebtors()
+        && isValidDebtor(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(debtorId)
+        && isActiveStaff()
+        && isValidDebtor(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByName == existing().createdByName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Admin & Insurance Head can edit debtor fields (including status corrections)
+          ((isAdmin() || isInsuranceHead()) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'docNumber', 'recordDate', 'fiscalMonth', 'accountCode', 'accountName', 'groupCode',
+            'debtorName', 'hnOrRef', 'amount', 'paidAmount', 'balance', 'status', 'dueDate',
+            'note', 'attachmentCount', 'updatedBy', 'updatedAt'
+          ]))
+          ||
+          // Tier 2A: Claim officer edits details only when not in terminal state ('paid' / 'cancelled')
+          (isClaim()
+            && existing().status != 'paid'
+            && existing().status != 'cancelled'
+            && incoming().paidAmount == existing().paidAmount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'docNumber', 'recordDate', 'fiscalMonth', 'accountCode', 'accountName', 'groupCode',
+              'debtorName', 'hnOrRef', 'amount', 'balance', 'status', 'dueDate',
+              'note', 'updatedBy', 'updatedAt'
+            ]))
+          ||
+          // Tier 2B: Finance records payments (updates paidAmount, balance, status)
+          (isFinance()
+            && existing().status != 'cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'paidAmount', 'balance', 'status', 'updatedBy', 'updatedAt'
+            ]))
+          ||
+          // Tier 2C: Attachment counter sync
+          (canManageDebtors()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'attachmentCount', 'updatedBy', 'updatedAt'
+            ]))
+        );
+
+      allow delete: if isValidId(debtorId) && (
+        isAdmin()
+        || isInsuranceHead()
+        || (isClaim() && existing().createdBy == request.auth.uid && existing().paidAmount == 0)
+      );
+
+      // Subcollection: Attachments (Master Gate checks parent debtor exists)
+      match /attachments/{attachmentId} {
+        allow get: if isValidId(debtorId) && isValidId(attachmentId) && isActiveStaff()
+          && exists(/databases/$(database)/documents/debtors/$(debtorId));
+        allow list: if isValidId(debtorId) && isActiveStaff()
+          && resource.data.debtorId == debtorId;
+
+        allow create: if isValidId(debtorId) && isValidId(attachmentId)
+          && canManageDebtors()
+          && exists(/databases/$(database)/documents/debtors/$(debtorId))
+          && isValidAttachment(incoming())
+          && incoming().debtorId == debtorId
+          && incoming().uploadedBy == request.auth.uid
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isValidId(debtorId) && isValidId(attachmentId)
+          && isActiveStaff()
+          && exists(/databases/$(database)/documents/debtors/$(debtorId))
+          && (isAdmin() || isInsuranceHead() || existing().uploadedBy == request.auth.uid);
+      }
+    }
+
+    // Payment Receipts (Atomic sync with parent debtor)
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.amount > 0;
+
+      allow create: if isValidId(paymentId)
+        && canRecordPayments()
+        && isValidPayment(incoming())
+        && incoming().recordedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/debtors/$(incoming().debtorId))
+        && getAfter(/databases/$(database)/documents/debtors/$(incoming().debtorId)).data.updatedAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isValidId(paymentId) && (isAdmin() || isFinance());
+    }
+
+    // Monthly Report Sign-offs
+    match /report_signoffs/{monthKey} {
+      allow get: if isValidId(monthKey) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.status in ['draft', 'verified', 'approved'];
+
+      allow create: if isValidId(monthKey)
+        && (isAdmin() || isInsuranceHead() || isDirector())
+        && isValidReportSignoff(incoming())
+        && incoming().fiscalMonth == monthKey
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(monthKey)
+        && isValidReportSignoff(incoming())
+        && incoming().fiscalMonth == existing().fiscalMonth
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'monthLabel', 'reporterName', 'reporterTitle', 'verifierName', 'verifierTitle',
+            'verifierApproved', 'verifierUid', 'verifierApprovedAt', 'directorName',
+            'directorTitle', 'directorSubtitle', 'directorApproved', 'directorUid',
+            'directorApprovedAt', 'status', 'updatedAt'
+          ]))
+          || (isInsuranceHead() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'reporterName', 'reporterTitle', 'verifierName', 'verifierTitle',
+            'verifierApproved', 'verifierUid', 'verifierApprovedAt', 'status', 'updatedAt'
+          ]))
+          || (isDirector() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'directorName', 'directorTitle', 'directorSubtitle',
+            'directorApproved', 'directorUid', 'directorApprovedAt', 'status', 'updatedAt'
+          ]))
+        );
+
+      allow delete: if isValidId(monthKey) && isAdmin();
+    }
+
+    // System Initialization Sentinel
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveStaff();
+      allow list: if false;
+      allow create, update: if isValidId(settingId)
+        && isAdmin()
+        && isValidSystemSetting(incoming())
+        && incoming().seededBy == request.auth.uid
+        && incoming().seededAt == request.time;
+      allow delete: if false;
+    }
+  }
+}
