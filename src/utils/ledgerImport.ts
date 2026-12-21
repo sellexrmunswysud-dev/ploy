@@ -1,9 +1,13 @@
 import * as XLSX from 'xlsx';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { OFFICIAL_ACCOUNTS } from '../data/officialAccounts';
+import { DEFAULT_SIGNOFF_NAMES, GROUP_1_LABEL, GROUP_2_LABEL, OFFICIAL_ACCOUNTS } from '../data/officialAccounts';
 import { OfficialAccountDefinition } from '../types';
-import { formatThaiMonth } from './formatters';
+import {
+  formatThaiMonth,
+  getCurrentMonthEndLabel,
+  getPrevMonthEndLabel,
+} from './formatters';
 
 // Configure Vite-bundled PDF.js worker (works on both AI Studio preview and GitHub Pages)
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
@@ -32,6 +36,13 @@ export interface ParsedLedgerRow {
   error?: string;
 }
 
+export interface PrintedTotals {
+  opening: number;
+  monthlyNew: number;
+  paid: number;
+  closing: number;
+}
+
 export interface ParseLedgerResult {
   fileName: string;
   fileKind: 'pdf' | 'spreadsheet';
@@ -44,6 +55,7 @@ export interface ParseLedgerResult {
   totalAmount: number;
   totalPaid: number;
   totalClosing: number;
+  printedGrandTotal?: PrintedTotals | null;
 }
 
 const THAI_MONTH_MAP: Record<string, string> = {
@@ -139,8 +151,26 @@ function clampDateToMonth(month: string, dayNum: number): string {
   return `${month}-${clampedDay}`;
 }
 
+function normalizeThaiPdfText(text: string): string {
+  // Excel-exported Thai PDFs frequently map 'า' (U+0E32) to 'ำ' (U+0E33) and insert stray spaces
+  return text.replace(/ำ/g, 'า').replace(/[.]+/g, ' ').replace(/\s+/g, ' ');
+}
+
 export function detectThaiMonthFromText(text: string): string | null {
-  const compact = text.replace(/[.]+/g, ' ').replace(/\s+/g, ' ');
+  const compact = normalizeThaiPdfText(text);
+  // Prefer the report subtitle "ประจำเดือน <month> <year>" over column sub-headers like "ณ 31 ตุลาคม 69"
+  const subtitleMatch = compact.match(/ประจ\s*า\s*เดือน\s*([^\d]{2,20})\s*(25\d{2}|20\d{2}|\d{2})\b/);
+  if (subtitleMatch && subtitleMatch[1] && subtitleMatch[2]) {
+    const rawMonth = subtitleMatch[1].replace(/\s+/g, '');
+    for (const [label, mm] of Object.entries(THAI_MONTH_MAP)) {
+      if (rawMonth.includes(label.replace(/\./g, ''))) {
+        const year = toCeYear(Number(subtitleMatch[2]));
+        if (year >= 2000 && year <= 2100) {
+          return `${year}-${mm}`;
+        }
+      }
+    }
+  }
   for (const [label, mm] of Object.entries(THAI_MONTH_MAP)) {
     const escaped = label.replace(/\./g, '\\.');
     const regex = new RegExp(`${escaped}\\s*(25\\d{2}|20\\d{2}|\\d{2})\\b`);
@@ -351,7 +381,8 @@ function buildSummaryResult(
   fileName: string,
   fileKind: 'pdf' | 'spreadsheet',
   detectedMonth: string | null,
-  rows: ParsedLedgerRow[]
+  rows: ParsedLedgerRow[],
+  printedGrandTotal?: PrintedTotals | null
 ): ParseLedgerResult {
   const validRows = rows.filter((r) => r.valid);
   return {
@@ -366,6 +397,7 @@ function buildSummaryResult(
     totalAmount: Number(validRows.reduce((s, r) => s + r.amount, 0).toFixed(2)),
     totalPaid: Number(validRows.reduce((s, r) => s + r.paidAmount, 0).toFixed(2)),
     totalClosing: Number(validRows.reduce((s, r) => s + r.closingBalance, 0).toFixed(2)),
+    printedGrandTotal: printedGrandTotal ?? null,
   };
 }
 
@@ -579,8 +611,36 @@ async function parseHospitalPdfBuffer(
     );
   }
 
+  // Extract the printed grand total ("รวมทั้งหมด") if present so we can alert on Excel SUM mismatches
+  let printedGrandTotal: PrintedTotals | null = null;
+  const grandTotalLabel = allItems.find(
+    (it) => normalizeThaiPdfText(it.str).replace(/\s+/g, '') === 'รวมทั้งหมด'
+  );
+  if (grandTotalLabel) {
+    const gtNums = allItems
+      .filter(
+        (it) =>
+          it.p === grandTotalLabel.p &&
+          Math.abs(it.y - grandTotalLabel.y) <= 8 &&
+          MONEY_TOKEN_REGEX.test(it.str.replace(/\s+/g, ''))
+      )
+      .sort((a, b) => a.endX - b.endX);
+    if (gtNums.length >= 4) {
+      const gtVals = [0, 0, 0, 0];
+      gtNums.forEach((it) => {
+        gtVals[nearestColumn(it.endX)] = parseNumber(it.str.replace(/\s+/g, ''));
+      });
+      printedGrandTotal = {
+        opening: gtVals[0],
+        monthlyNew: gtVals[1],
+        paid: gtVals[2],
+        closing: gtVals[3],
+      };
+    }
+  }
+
   rows.sort((a, b) => a.rowIndex - b.rowIndex);
-  return buildSummaryResult(fileName, 'pdf', detectedMonth, rows);
+  return buildSummaryResult(fileName, 'pdf', detectedMonth, rows, printedGrandTotal);
 }
 
 export async function parseLedgerImportFile(
@@ -614,18 +674,18 @@ export async function parseLedgerImportFile(
 
   // Try detecting Thai month from top title rows or file name
   const topTitleText = matrix
-    .slice(0, 6)
+    .slice(0, 8)
     .map((r) => (r || []).map((c) => normalizeText(c)).join(' '))
     .join(' ');
   const detectedMonth =
     detectThaiMonthFromText(topTitleText) || detectThaiMonthFromText(file.name);
 
-  // Locate header row within first 10 rows
+  // Locate header row within first 12 rows
   let headerRowIdx = 0;
   let bestScore = -1;
   let bestMap: Partial<Record<FieldKey, number>> = {};
 
-  for (let i = 0; i < Math.min(10, matrix.length); i += 1) {
+  for (let i = 0; i < Math.min(12, matrix.length); i += 1) {
     const candidateHeaders = (matrix[i] || []).map((cell) => normalizeText(cell));
     const map = detectColumnMap(candidateHeaders);
     const score = Object.keys(map).length;
@@ -638,7 +698,7 @@ export async function parseLedgerImportFile(
 
   if (bestMap.accountCode === undefined && bestMap.accountName === undefined) {
     throw new Error(
-      'ไม่พบคอลัมน์ "รหัสบัญชี" หรือ "ชื่อสิทธิ" ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบเพื่อดูรูปแบบที่รองรับ'
+      'ไม่พบคอลัมน์ "รหัสบัญชี" หรือ "รายการ" ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบเพื่อดูรูปแบบที่รองรับ'
     );
   }
   if (
@@ -647,7 +707,7 @@ export async function parseLedgerImportFile(
     bestMap.closingBalance === undefined
   ) {
     throw new Error(
-      'ไม่พบคอลัมน์ยอดเงิน ("ยอดลูกหนี้ของเดือน" / "ยอดตั้งหนี้" / "ยอดยกมา") ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบ'
+      'ไม่พบคอลัมน์ยอดเงิน ("ยอดลูกหนี้ของเดือน" / "ยอดลูกหนี้ยกมา") ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบ'
     );
   }
 
@@ -655,6 +715,7 @@ export async function parseLedgerImportFile(
     ? targetMonth
     : detectedMonth || targetMonth;
   const rows: ParsedLedgerRow[] = [];
+  let printedGrandTotal: PrintedTotals | null = null;
 
   for (let r = headerRowIdx + 1; r < matrix.length; r += 1) {
     const rawRow = matrix[r] || [];
@@ -663,7 +724,10 @@ export async function parseLedgerImportFile(
       return idx !== undefined ? rawRow[idx] : '';
     };
 
-    const codeRaw = normalizeText(getCell('accountCode'));
+    const rowJoined = rawRow.map((c) => normalizeText(c)).join(' ');
+    const rowCompact = normalizeThaiPdfText(rowJoined).replace(/\s+/g, '');
+
+    const rawCodeCell = normalizeText(getCell('accountCode'));
     const accNameRaw = normalizeText(getCell('accountName'));
     const debtorNameRaw = normalizeText(getCell('debtorName'));
     const openingRaw = Math.max(0, parseNumber(getCell('openingBalance')));
@@ -678,30 +742,59 @@ export async function parseLedgerImportFile(
       closingColVal
     );
 
-    // Skip empty / group header / subtotal rows
+    // Capture printed grand total row ("รวมทั้งหมด") before skipping summary rows
+    if (rowCompact.includes('รวมทั้งหมด')) {
+      printedGrandTotal = {
+        opening: openingRaw,
+        monthlyNew: monthlyNewRaw,
+        paid: paidRaw,
+        closing: closingColVal ?? Number((openingRaw + monthlyNewRaw - paidRaw).toFixed(2)),
+      };
+      continue;
+    }
+
+    // Skip signatory / footer / group header / subtotal / blank rows
+    if (
+      rowCompact.includes('ผู้รายงาน') ||
+      rowCompact.includes('ผู้ตรวจสอบ') ||
+      rowCompact.includes('ผู้รับรอง') ||
+      rowCompact.includes('ตำแหน่ง') ||
+      rowCompact.includes('รหัส110205010')
+    ) {
+      continue;
+    }
+
+    // Support combined "รายการ" cell such as "1102050101.102 ลูกหนี้ค่าสิ่งส่งตรวจหน่วยงานภาครัฐ"
+    const embeddedCodeMatch =
+      rawCodeCell.match(ACCOUNT_CODE_REGEX) ||
+      accNameRaw.match(ACCOUNT_CODE_REGEX) ||
+      debtorNameRaw.match(ACCOUNT_CODE_REGEX);
+    const codeRaw = rawCodeCell || (embeddedCodeMatch ? embeddedCodeMatch[1] : '');
+
     if (!codeRaw && !debtorNameRaw && openingRaw === 0 && monthlyNewRaw === 0 && paidRaw === 0) {
       continue;
     }
     if (
       debtorNameRaw.startsWith('รวม') ||
       accNameRaw.startsWith('รวม') ||
-      codeRaw.startsWith('รวม') ||
-      accNameRaw.includes('รหัส 110205010') ||
-      codeRaw.includes('รหัส 110205010')
+      codeRaw.startsWith('รวม')
     ) {
       continue;
     }
-    // Skip pure zero summary rows
+    // Skip pure zero summary rows when using the 4-column summary format
     if (
       bestMap.openingBalance !== undefined &&
       openingRaw === 0 &&
       monthlyNewRaw === 0 &&
-      paidRaw === 0
+      paidRaw === 0 &&
+      (closingColVal ?? 0) === 0
     ) {
       continue;
     }
 
-    const matched = matchOfficialAccount(codeRaw, accNameRaw || debtorNameRaw);
+    const cleanedAccName = accNameRaw.replace(ACCOUNT_CODE_REGEX, '').trim();
+    const cleanedDebtorName = debtorNameRaw.replace(ACCOUNT_CODE_REGEX, '').trim();
+    const matched = matchOfficialAccount(codeRaw, cleanedAccName || cleanedDebtorName);
     const rawDate = parseSpreadsheetDate(getCell('recordDate'), effectiveFallbackMonth);
     const finalDate = forceTargetMonth
       ? clampDateToMonth(targetMonth, Number(rawDate.slice(8, 10)) || 1)
@@ -714,11 +807,11 @@ export async function parseLedgerImportFile(
       normalizeText(getCell('docNumber')) ||
       `AR-${ymShort}-${String(matched?.seq || rows.length + 1).padStart(3, '0')}`;
     const debtorName =
-      debtorNameRaw ||
-      (matched ? `${matched.name} (${formatThaiMonth(finalMonth)})` : accNameRaw || '-');
+      cleanedDebtorName ||
+      (matched ? `${matched.name} (${formatThaiMonth(finalMonth)})` : cleanedAccName || '-');
     const hnOrRefInput = normalizeText(getCell('hnOrRef'));
     const hnOrRef =
-      openingRaw > 0
+      openingRaw > 0 || bestMap.openingBalance !== undefined
         ? `ยกมา ${openingRaw.toLocaleString('en-US', {
             minimumFractionDigits: 2,
           })} | เดือน ${monthlyNewRaw.toLocaleString('en-US', {
@@ -759,12 +852,12 @@ export async function parseLedgerImportFile(
     }
 
     rows.push({
-      rowIndex: r + 1,
+      rowIndex: matched?.seq || r + 1,
       docNumber: docNumber.slice(0, 60),
       recordDate: finalDate,
       fiscalMonth: finalMonth,
       accountCode: matched?.code || codeRaw,
-      accountName: matched?.name || accNameRaw || '-',
+      accountName: matched?.name || cleanedAccName || '-',
       groupCode: matched?.groupCode || '',
       debtorName: debtorName.slice(0, 200),
       hnOrRef: hnOrRef.slice(0, 100),
@@ -781,71 +874,207 @@ export async function parseLedgerImportFile(
     });
   }
 
-  return buildSummaryResult(file.name, 'spreadsheet', detectedMonth, rows);
+  return buildSummaryResult(file.name, 'spreadsheet', detectedMonth, rows, printedGrandTotal);
 }
 
 export function downloadDebtorImportTemplate(
   targetMonth: string,
-  format: 'xlsx' | 'csv' = 'xlsx'
+  format: 'xlsx' | 'csv' = 'xlsx',
+  initialOpeningByCode?: Record<string, number>
 ): void {
-  const ym = targetMonth.slice(2, 4) + targetMonth.slice(5, 7);
   const thaiMonth = formatThaiMonth(targetMonth);
-  const headers = [
-    'เลขที่เอกสาร',
-    'วันที่บันทึก',
-    'รหัสบัญชี',
-    'ชื่อสิทธิ / ชื่อลูกหนี้',
-    'HN/Statement',
-    'ยอดลูกหนี้ยกมา',
-    'ยอดลูกหนี้ของเดือน',
-    'ยอดรับชำระระหว่างเดือน',
-    'ยอดลูกหนี้ยกไป',
-    'หมายเหตุ',
+  const prevEnd = getPrevMonthEndLabel(targetMonth).replace('.', ' ');
+  const currEnd = getCurrentMonthEndLabel(targetMonth);
+
+  const g1Accounts = OFFICIAL_ACCOUNTS.filter((a) => a.groupCode === '1102050101');
+  const g2Accounts = OFFICIAL_ACCOUNTS.filter((a) => a.groupCode === '1102050102');
+
+  const sheetRows: (string | number)[][] = [
+    ['รายงานสรุปการเรียกเก็บลูกหนี้และยอดคงเหลือลูกหนี้แต่ละสิทธิ'],
+    [`ประจำเดือน ${thaiMonth}`],
+    ['งานประกันสุขภาพฯ โรงพยาบาลสังขละบุรี จังหวัดกาญจนบุรี'],
+    [],
+    [
+      'ลำดับ',
+      'รหัสบัญชี',
+      'รายการ',
+      `ยอดลูกหนี้ยกมา ณ ${prevEnd}`,
+      'ยอดลูกหนี้ของเดือน',
+      'ยอดรับชำระระหว่างเดือน',
+      `ยอดลูกหนี้ยกไป ณ ${currEnd}`,
+      'หมายเหตุ',
+    ],
+    [GROUP_1_LABEL],
   ];
 
-  const sample1 = OFFICIAL_ACCOUNTS[5]; // UC OP
-  const sample2 = OFFICIAL_ACCOUNTS[21]; // CGD OP
+  // Track 1-based Excel row indices for live formulas
+  const g1StartRow = sheetRows.length + 1;
+  g1Accounts.forEach((acc) => {
+    const opening = Number((initialOpeningByCode?.[acc.code] ?? 0).toFixed(2));
+    sheetRows.push([
+      acc.seq,
+      acc.code,
+      acc.name,
+      opening,
+      0,
+      0,
+      opening,
+      acc.defaultNote || '',
+    ]);
+  });
+  const g1EndRow = sheetRows.length;
+  const g1OpeningTotal = g1Accounts.reduce(
+    (s, a) => s + Number((initialOpeningByCode?.[a.code] ?? 0).toFixed(2)),
+    0
+  );
+  const g1SubtotalRow = sheetRows.length + 1;
+  sheetRows.push([
+    '',
+    '',
+    'รวม',
+    Number(g1OpeningTotal.toFixed(2)),
+    0,
+    0,
+    Number(g1OpeningTotal.toFixed(2)),
+    '',
+  ]);
 
-  const rows = [
-    headers,
-    [
-      `AR-${ym}-006`,
-      `${targetMonth}-05`,
-      sample1.code,
-      `${sample1.name} (${thaiMonth})`,
-      `STM-${ym}-006`,
-      0.0,
-      125000.0,
-      125000.0,
-      0.0,
-      `รูปแบบเดียวกับรายงานสรุป 52 สิทธิ`,
-    ],
-    [
-      `AR-${ym}-022`,
-      `${targetMonth}-10`,
-      sample2.code,
-      `${sample2.name} (${thaiMonth})`,
-      `STM-${ym}-022`,
-      1495492.25,
-      663169.35,
-      652339.85,
-      1506321.75,
-      `มียอดยกมา + ของเดือน - รับชำระ = ยกไป`,
-    ],
+  sheetRows.push([GROUP_2_LABEL]);
+  const g2StartRow = sheetRows.length + 1;
+  g2Accounts.forEach((acc) => {
+    const opening = Number((initialOpeningByCode?.[acc.code] ?? 0).toFixed(2));
+    sheetRows.push([
+      acc.seq,
+      acc.code,
+      acc.name,
+      opening,
+      0,
+      0,
+      opening,
+      acc.defaultNote || '',
+    ]);
+  });
+  const g2EndRow = sheetRows.length;
+  const g2OpeningTotal = g2Accounts.reduce(
+    (s, a) => s + Number((initialOpeningByCode?.[a.code] ?? 0).toFixed(2)),
+    0
+  );
+  const g2SubtotalRow = sheetRows.length + 1;
+  sheetRows.push([
+    '',
+    '',
+    'รวม',
+    Number(g2OpeningTotal.toFixed(2)),
+    0,
+    0,
+    Number(g2OpeningTotal.toFixed(2)),
+    '',
+  ]);
+
+  const grandTotalRow = sheetRows.length + 1;
+  sheetRows.push([
+    '',
+    '',
+    'รวมทั้งหมด',
+    Number((g1OpeningTotal + g2OpeningTotal).toFixed(2)),
+    0,
+    0,
+    Number((g1OpeningTotal + g2OpeningTotal).toFixed(2)),
+    '',
+  ]);
+
+  // Blank row + official 3-signatory block matching the sample PDF
+  sheetRows.push([]);
+  sheetRows.push([
+    '',
+    '',
+    DEFAULT_SIGNOFF_NAMES.reporterName,
+    '',
+    DEFAULT_SIGNOFF_NAMES.verifierName,
+    '',
+    DEFAULT_SIGNOFF_NAMES.directorName,
+    '',
+  ]);
+  sheetRows.push([
+    '',
+    '',
+    `ตำแหน่ง ${DEFAULT_SIGNOFF_NAMES.reporterTitle}`,
+    '',
+    `ตำแหน่ง ${DEFAULT_SIGNOFF_NAMES.verifierTitle}`,
+    '',
+    `ตำแหน่ง ${DEFAULT_SIGNOFF_NAMES.directorTitle}`,
+    '',
+  ]);
+  sheetRows.push([
+    '',
+    '',
+    'ผู้รายงาน',
+    '',
+    'ผู้ตรวจสอบ',
+    '',
+    DEFAULT_SIGNOFF_NAMES.directorSubtitle,
+    '',
+  ]);
+
+  const ws = XLSX.utils.aoa_to_sheet(sheetRows);
+
+  // Merge title and group header rows
+  ws['!merges'] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: 7 } },
+    { s: { r: 2, c: 0 }, e: { r: 2, c: 7 } },
+    { s: { r: 5, c: 0 }, e: { r: 5, c: 7 } },
+    { s: { r: g1SubtotalRow, c: 0 }, e: { r: g1SubtotalRow, c: 7 } },
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(rows);
+  // Attach Excel formulas for closing balances, group subtotals, and grand total
+  if (format === 'xlsx') {
+    for (let r = g1StartRow; r <= g1EndRow; r += 1) {
+      ws[`G${r}`] = { t: 'n', f: `D${r}+E${r}-F${r}`, v: ws[`D${r}`]?.v ?? 0 };
+    }
+    ['D', 'E', 'F', 'G'].forEach((col) => {
+      ws[`${col}${g1SubtotalRow}`] = {
+        t: 'n',
+        f: `SUM(${col}${g1StartRow}:${col}${g1EndRow})`,
+        v: ws[`${col}${g1SubtotalRow}`]?.v ?? 0,
+      };
+    });
+    for (let r = g2StartRow; r <= g2EndRow; r += 1) {
+      ws[`G${r}`] = { t: 'n', f: `D${r}+E${r}-F${r}`, v: ws[`D${r}`]?.v ?? 0 };
+    }
+    ['D', 'E', 'F', 'G'].forEach((col) => {
+      ws[`${col}${g2SubtotalRow}`] = {
+        t: 'n',
+        f: `SUM(${col}${g2StartRow}:${col}${g2EndRow})`,
+        v: ws[`${col}${g2SubtotalRow}`]?.v ?? 0,
+      };
+      ws[`${col}${grandTotalRow}`] = {
+        t: 'n',
+        f: `${col}${g1SubtotalRow}+${col}${g2SubtotalRow}`,
+        v: ws[`${col}${grandTotalRow}`]?.v ?? 0,
+      };
+    });
+    // Format money columns cleanly as #,##0.00
+    for (let r = g1StartRow; r <= grandTotalRow; r += 1) {
+      if (r === g1SubtotalRow + 1) continue; // group 2 header row
+      ['D', 'E', 'F', 'G'].forEach((col) => {
+        const cell = ws[`${col}${r}`];
+        if (cell && cell.t === 'n') {
+          cell.z = '#,##0.00';
+        }
+      });
+    }
+  }
+
   ws['!cols'] = [
-    { wch: 15 },
-    { wch: 13 },
-    { wch: 22 },
-    { wch: 42 },
-    { wch: 15 },
-    { wch: 16 },
+    { wch: 7 },
     { wch: 18 },
+    { wch: 52 },
+    { wch: 22 },
     { wch: 20 },
-    { wch: 16 },
-    { wch: 32 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 22 },
   ];
 
   const wb = XLSX.utils.book_new();
@@ -857,11 +1086,11 @@ export function downloadDebtorImportTemplate(
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `แม่แบบนำเข้าทะเบียนคุมลูกหนี้_${targetMonth}.csv`;
+    a.download = `รายงานสรุปลูกหนี้52สิทธิ_${targetMonth}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     return;
   }
 
-  XLSX.writeFile(wb, `แม่แบบนำเข้าทะเบียนคุมลูกหนี้_${targetMonth}.xlsx`);
+  XLSX.writeFile(wb, `รายงานสรุปลูกหนี้52สิทธิ_${targetMonth}.xlsx`);
 }
