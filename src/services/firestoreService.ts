@@ -749,51 +749,95 @@ export async function importOfficialOct69Data(
     }
   }
 
-  // Batch 2: Attach official October 2569 PDF reference file and record payments after parent debtors exist
+  // Batch 2+: Attach official October 2569 PDF reference file and record payments in small chunks
+  // (stays well within Firestore's 20 cross-document rule lookup limit per writeBatch).
   let attachedCount = 0;
-  if (debtorRefsForAttachment.length > 0 || paymentsForBatch2.length > 0) {
-    const batch2 = writeBatch(db);
-    const updatedDebtorsInBatch2 = new Set<string>();
 
-    for (const item of debtorRefsForAttachment) {
-      const attId = `att_pdf_${item.debtorId}`;
-      batch2.set(doc(db, 'debtors', item.debtorId, 'attachments', attId), {
-        debtorId: item.debtorId,
-        fileName: OFFICIAL_OCT69_PDF_NAME,
-        fileType: 'application/pdf',
-        fileSize: 256000,
-        dataUrl: OFFICIAL_OCT69_PDF_URL,
-        docType: 'หนังสือส่งเบิก / ใบแจ้งหนี้',
-        note: `เอกสารต้นฉบับรายงานสรุปทะเบียนคุมลูกหนี้ ต.ค. 69 (ลำดับที่ ${item.seq})`,
-        uploadedBy: user.uid,
-        uploadedByName: clampStr(user.displayName, 120),
-        createdAt: serverTimestamp(),
-      });
-      batch2.update(doc(db, 'debtors', item.debtorId), {
-        attachmentCount: increment(1),
-        updatedBy: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-      updatedDebtorsInBatch2.add(item.debtorId);
-      attachedCount += 1;
-    }
+  if (debtorRefsForAttachment.length > 0) {
+    const existingAttDocs = await Promise.all(
+      debtorRefsForAttachment.map((item) =>
+        getDoc(doc(db, 'debtors', item.debtorId, 'attachments', `att_pdf_${item.debtorId}`)).catch(
+          () => null
+        )
+      )
+    );
 
-    for (const payItem of paymentsForBatch2) {
-      const targetDebtorId = String(payItem.data.debtorId);
-      if (!updatedDebtorsInBatch2.has(targetDebtorId)) {
-        batch2.update(doc(db, 'debtors', targetDebtorId), {
+    const ATT_CHUNK_SIZE = 8;
+    for (let i = 0; i < debtorRefsForAttachment.length; i += ATT_CHUNK_SIZE) {
+      const chunk = debtorRefsForAttachment.slice(i, i + ATT_CHUNK_SIZE);
+      const attBatch = writeBatch(db);
+      let chunkOps = 0;
+
+      for (let j = 0; j < chunk.length; j += 1) {
+        const item = chunk[j];
+        const attSnap = existingAttDocs[i + j];
+        const attId = `att_pdf_${item.debtorId}`;
+
+        if (!attSnap || !attSnap.exists()) {
+          attBatch.set(doc(db, 'debtors', item.debtorId, 'attachments', attId), {
+            debtorId: item.debtorId,
+            fileName: OFFICIAL_OCT69_PDF_NAME,
+            fileType: 'application/pdf',
+            fileSize: 256000,
+            dataUrl: OFFICIAL_OCT69_PDF_URL,
+            docType: 'หนังสือส่งเบิก / ใบแจ้งหนี้',
+            note: `เอกสารต้นฉบับรายงานสรุปทะเบียนคุมลูกหนี้ ต.ค. 69 (ลำดับที่ ${item.seq})`,
+            uploadedBy: user.uid,
+            uploadedByName: clampStr(user.displayName, 120),
+            createdAt: serverTimestamp(),
+          });
+          chunkOps += 1;
+        }
+
+        attBatch.update(doc(db, 'debtors', item.debtorId), {
+          attachmentCount: increment(1),
           updatedBy: user.uid,
           updatedAt: serverTimestamp(),
         });
-        updatedDebtorsInBatch2.add(targetDebtorId);
+        chunkOps += 1;
+        attachedCount += 1;
       }
-      batch2.set(doc(db, 'payments', payItem.id), payItem.data);
-    }
 
-    try {
-      await batch2.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'debtors/oct69_attachments');
+      if (chunkOps > 0) {
+        try {
+          await attBatch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, 'debtors/oct69_attachments');
+        }
+      }
+    }
+  }
+
+  if (paymentsForBatch2.length > 0) {
+    const existingPayDocs = await Promise.all(
+      paymentsForBatch2.map((payItem) =>
+        getDoc(doc(db, 'payments', payItem.id)).catch(() => null)
+      )
+    );
+    const pendingPayments = paymentsForBatch2.filter((_, idx) => {
+      const snap = existingPayDocs[idx];
+      return !snap || !snap.exists();
+    });
+
+    const PAY_CHUNK_SIZE = 6;
+    for (let i = 0; i < pendingPayments.length; i += PAY_CHUNK_SIZE) {
+      const chunk = pendingPayments.slice(i, i + PAY_CHUNK_SIZE);
+      const payBatch = writeBatch(db);
+
+      for (const payItem of chunk) {
+        const targetDebtorId = String(payItem.data.debtorId);
+        payBatch.update(doc(db, 'debtors', targetDebtorId), {
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        payBatch.set(doc(db, 'payments', payItem.id), payItem.data);
+      }
+
+      try {
+        await payBatch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, 'payments/oct69_import');
+      }
     }
   }
 
