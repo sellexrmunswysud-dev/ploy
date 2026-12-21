@@ -15,7 +15,7 @@ jobs:
 
       - name: Install dependencies and build
         run: |
-          bun install --frozen-lockfile
+          bun install
           bun run build
 
       - name: Deploy Hosting and Firestore rules to ploy-d797f
