@@ -1,10 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, Pencil, Printer, X } from 'lucide-react';
 import {
   DEFAULT_SIGNOFF_NAMES,
   GROUP_1_LABEL,
   GROUP_2_LABEL,
-  OFFICIAL_ACCOUNTS,
 } from '../data/officialAccounts';
 import { saveReportSignoff } from '../services/firestoreService';
 import {
@@ -91,6 +90,18 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
   const [editDirectorSubtitle, setEditDirectorSubtitle] = useState(
     currentSignoff.directorSubtitle
   );
+
+  // Keep modal draft fields aligned when report_signoffs updates live from Firebase
+  useEffect(() => {
+    if (showSignatoryModal) return;
+    setEditReporterName(currentSignoff.reporterName);
+    setEditReporterTitle(currentSignoff.reporterTitle);
+    setEditVerifierName(currentSignoff.verifierName);
+    setEditVerifierTitle(currentSignoff.verifierTitle);
+    setEditDirectorName(currentSignoff.directorName);
+    setEditDirectorTitle(currentSignoff.directorTitle);
+    setEditDirectorSubtitle(currentSignoff.directorSubtitle);
+  }, [currentSignoff, showSignatoryModal]);
 
   // Compute all 52 rows matching the attached official PDF format (live-synced with Debtor Ledger CRUD & attachments)
   const reportData = useMemo(() => {

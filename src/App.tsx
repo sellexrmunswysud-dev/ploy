@@ -53,6 +53,7 @@ import {
   importOfficialOct69Data,
   loadRolePermissions,
   seedSampleHospitalData,
+  syncAccountCodesToFirestore,
 } from './services/firestoreService';
 import {
   DebtorRecord,
@@ -124,6 +125,7 @@ function HospitalApp() {
   );
   const [hasSeededSystem, setHasSeededSystem] = useState<boolean>(true);
   const [loadingData, setLoadingData] = useState(false);
+  const [autoImportError, setAutoImportError] = useState<string | null>(null);
   const [openCreateSignal, setOpenCreateSignal] = useState(0);
   const autoImportOct69Ref = useRef(false);
 
@@ -218,8 +220,42 @@ function HospitalApp() {
     return unsub;
   }, [loadProfileForVerifiedUser]);
 
+  const userProfileUid = userProfile?.uid || null;
+  const userProfileStatus = userProfile?.status || null;
+
+  // Real-time listener on the signed-in user's profile so admin role/status/profile changes apply immediately
+  useEffect(() => {
+    if (!authReady || !userProfileUid) return;
+    const unsubUser = onSnapshot(
+      doc(db, 'users', userProfileUid),
+      (snap) => {
+        if (!snap.exists()) return;
+        const fresh = snap.data() as UserProfile;
+        setUserProfile((prev) => {
+          if (
+            prev &&
+            prev.uid === fresh.uid &&
+            prev.role === fresh.role &&
+            prev.status === fresh.status &&
+            prev.displayName === fresh.displayName &&
+            prev.position === fresh.position &&
+            prev.department === fresh.department &&
+            prev.photoURL === fresh.photoURL
+          ) {
+            return prev;
+          }
+          return fresh;
+        });
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, `users/${userProfileUid}`);
+      }
+    );
+    return () => unsubUser();
+  }, [authReady, userProfileUid]);
+
   const refreshAuxiliaryData = useCallback(async () => {
-    if (!userProfile || userProfile.status !== 'active') return;
+    if (!userProfileUid || userProfileStatus !== 'active') return;
     setLoadingData(true);
     try {
       const [perms, signoffSnap, sysSnap] = await Promise.all([
@@ -248,16 +284,14 @@ function HospitalApp() {
     } finally {
       setLoadingData(false);
     }
-  }, [userProfile]);
+  }, [userProfileUid, userProfileStatus]);
 
   useEffect(() => {
-    if (!authReady || !userProfile || userProfile.status !== 'active') {
+    if (!authReady || !userProfileUid || userProfileStatus !== 'active') {
       setDebtorsLoaded(false);
       setPaymentsLoaded(false);
       return;
     }
-
-    refreshAuxiliaryData();
 
     const debtorsQuery = query(
       collection(db, 'debtors'),
@@ -301,11 +335,66 @@ function HospitalApp() {
       }
     );
 
+    const rolePermsQuery = query(
+      collection(db, 'role_permissions'),
+      where('roleId', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(10)
+    );
+    const unsubRolePerms = onSnapshot(
+      rolePermsQuery,
+      (snap) => {
+        const next: Record<UserRole, RolePermission> = { ...DEFAULT_ROLE_PERMISSIONS };
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as RolePermission;
+          if (data.roleId && next[data.roleId]) {
+            next[data.roleId] = data;
+          }
+        });
+        setRolePermissions(next);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'role_permissions');
+      }
+    );
+
+    const signoffsQuery = query(
+      collection(db, 'report_signoffs'),
+      where('status', 'in', ['draft', 'verified', 'approved']),
+      limit(36)
+    );
+    const unsubSignoffs = onSnapshot(
+      signoffsQuery,
+      (snap) => {
+        const signMap: Record<string, ReportSignoff> = {};
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as ReportSignoff;
+          signMap[data.fiscalMonth] = data;
+        });
+        setSignoffs(signMap);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'report_signoffs');
+      }
+    );
+
+    const unsubSystemSetting = onSnapshot(
+      doc(db, 'settings', 'system'),
+      (snap) => {
+        setHasSeededSystem(Boolean(snap.exists() && snap.data()?.seeded));
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, 'settings/system');
+      }
+    );
+
     return () => {
       unsubDebtors();
       unsubPayments();
+      unsubRolePerms();
+      unsubSignoffs();
+      unsubSystemSetting();
     };
-  }, [authReady, userProfile, refreshAuxiliaryData]);
+  }, [authReady, userProfileUid, userProfileStatus]);
 
   useEffect(() => {
     if (!authReady || !userProfile || userProfile.status !== 'active') return;
@@ -346,17 +435,27 @@ function HospitalApp() {
         await importOfficialOct69Data(userProfile, debtors, payments, {
           markSentinel: userProfile.role === 'admin',
         });
+        if (userProfile.role === 'admin' || userProfile.role === 'insurance_head') {
+          await syncAccountCodesToFirestore({
+            user: userProfile,
+            debtors,
+            payments,
+          });
+        }
         try {
           localStorage.setItem('sk_oct69_imported_v2', 'done');
         } catch {
           // Ignore storage errors
         }
-        await refreshAuxiliaryData();
+        setAutoImportError(null);
       } catch (err) {
         console.error('Auto-import Oct 2569 PDF ledger failed:', err);
+        setAutoImportError(
+          'ไม่สามารถนำเข้าข้อมูลตั้งต้นเดือน ต.ค. 69 ลงฐานข้อมูล Firebase อัตโนมัติได้ กรุณาตรวจสอบสิทธิ์ผู้ใช้งานหรือกดนำเข้าข้อมูลในหน้า "ทะเบียนคุมลูกหนี้"'
+        );
       }
     })();
-  }, [authReady, userProfile, debtorsLoaded, paymentsLoaded, debtors, payments, refreshAuxiliaryData]);
+  }, [authReady, userProfile, debtorsLoaded, paymentsLoaded, debtors, payments]);
 
   const effectiveRole: UserRole = useMemo(() => {
     if (userProfile?.role === 'admin' && previewRole) {
@@ -368,6 +467,15 @@ function HospitalApp() {
   const effectivePermissions: RolePermission = useMemo(() => {
     return rolePermissions[effectiveRole] || DEFAULT_ROLE_PERMISSIONS[effectiveRole];
   }, [rolePermissions, effectiveRole]);
+
+  // Fall back safely if permissions for the current tab are revoked live via Firebase
+  useEffect(() => {
+    if (activeTab === 'users' && !effectivePermissions.canManageUsers) {
+      setActiveTab(effectivePermissions.canViewDashboard ? 'dashboard' : 'ledger');
+    } else if (activeTab === 'dashboard' && !effectivePermissions.canViewDashboard) {
+      setActiveTab('ledger');
+    }
+  }, [activeTab, effectivePermissions.canManageUsers, effectivePermissions.canViewDashboard]);
 
   async function handleSignInGoogle() {
     setAuthError(null);
@@ -482,6 +590,7 @@ function HospitalApp() {
   async function handleSignOut() {
     await signOut(auth);
     autoImportOct69Ref.current = false;
+    setAutoImportError(null);
     setUserProfile(null);
     setUnverifiedEmail(null);
     setAuthError(null);
@@ -743,6 +852,18 @@ function HospitalApp() {
 
         {/* Viewport Container */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1400px] w-full mx-auto">
+          {autoImportError && (
+            <div className="mb-4 px-4 py-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 text-sm flex items-start justify-between gap-4">
+              <span>{autoImportError}</span>
+              <button
+                type="button"
+                onClick={() => setAutoImportError(null)}
+                className="text-xs font-medium underline shrink-0 cursor-pointer"
+              >
+                ปิด
+              </button>
+            </div>
+          )}
           {activeTab === 'dashboard' && (
             <DashboardView
               debtors={debtors}

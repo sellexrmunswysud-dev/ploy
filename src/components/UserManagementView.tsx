@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Pencil, ShieldCheck, Trash2, UserPlus, X } from 'lucide-react';
+import {
+  collection,
+  limit,
+  onSnapshot,
+  query,
+  where,
+} from 'firebase/firestore';
 import { ROLE_META } from '../data/officialAccounts';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   createOrUpdateUserInvite,
   deleteUserInvite,
-  listUserInvites,
-  listUsers,
   saveRolePermission,
   updateUserAccess,
 } from '../services/firestoreService';
@@ -81,28 +87,62 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setDraftMatrix(rolePermissions);
   }, [rolePermissions]);
 
-  async function loadAllUsers() {
-    setLoading(true);
-    try {
-      const [uList, iList] = await Promise.all([listUsers(), listUserInvites()]);
-      setUsers(uList);
-      setInvites(iList);
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        msg: err instanceof Error ? err.message : 'ไม่สามารถโหลดรายชื่อผู้ใช้งานได้',
-      });
-    } finally {
-      setLoading(false);
-    }
-  }
-
   useEffect(() => {
-    if (currentUser.role === 'admin') {
-      loadAllUsers();
-    } else {
+    if (currentUser.role !== 'admin') {
       setLoading(false);
+      return;
     }
+
+    setLoading(true);
+    let usersLoaded = false;
+    let invitesLoaded = false;
+    const markLoaded = () => {
+      if (usersLoaded && invitesLoaded) setLoading(false);
+    };
+
+    const usersQuery = query(
+      collection(db, 'users'),
+      where('role', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(100)
+    );
+    const unsubUsers = onSnapshot(
+      usersQuery,
+      (snap) => {
+        setUsers(snap.docs.map((d) => d.data() as UserProfile));
+        usersLoaded = true;
+        markLoaded();
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'users');
+      }
+    );
+
+    const invitesQuery = query(
+      collection(db, 'user_invites'),
+      where('role', 'in', ['admin', 'director', 'insurance_head', 'finance', 'claim']),
+      limit(100)
+    );
+    const unsubInvites = onSnapshot(
+      invitesQuery,
+      (snap) => {
+        setInvites(
+          snap.docs.map((d) => ({
+            ...(d.data() as Omit<UserInvite, 'id'>),
+            id: d.id,
+          }))
+        );
+        invitesLoaded = true;
+        markLoaded();
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'user_invites');
+      }
+    );
+
+    return () => {
+      unsubUsers();
+      unsubInvites();
+    };
   }, [currentUser.role]);
 
   async function handleSaveInvite(e: React.FormEvent) {
@@ -128,7 +168,6 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         type: 'ok',
         msg: 'เพิ่มสิทธิ์เจ้าหน้าที่ล่วงหน้าเรียบร้อยแล้ว เจ้าหน้าที่สามารถเข้าสู่ระบบด้วยอีเมลดังกล่าวได้ทันที',
       });
-      await loadAllUsers();
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -162,8 +201,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         status: editStatus,
       });
       setEditingUser(null);
-      setFeedback({ type: 'ok', msg: `อัปเดตสิทธิ์ของ ${editName} เรียบร้อยแล้ว` });
-      await loadAllUsers();
+      setFeedback({
+        type: 'ok',
+        msg: `อัปเดตสิทธิ์ของ ${editName} และซิงก์อัตโนมัติลงฐานข้อมูลเรียบร้อยแล้ว`,
+      });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -177,7 +218,10 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   async function handleDeleteInvite(id: string) {
     try {
       await deleteUserInvite(id);
-      await loadAllUsers();
+      setFeedback({
+        type: 'ok',
+        msg: 'ยกเลิกคำเชิญและซิงก์ลงฐานข้อมูลเรียบร้อยแล้ว',
+      });
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -186,14 +230,42 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
   }
 
-  function togglePermissionFlag(role: UserRole, key: keyof RolePermission) {
+  async function togglePermissionFlag(role: UserRole, key: keyof RolePermission) {
+    if (currentUser.role !== 'admin') return;
+    const prevPerm = draftMatrix[role];
+    if (!prevPerm) return;
+
+    const nextPerm: RolePermission = {
+      ...prevPerm,
+      [key]: !prevPerm[key],
+    };
+
+    // Optimistic update + automatic immediate persistence to Firebase Firestore
     setDraftMatrix((prev) => ({
       ...prev,
-      [role]: {
-        ...prev[role],
-        [key]: !prev[role][key],
-      },
+      [role]: nextPerm,
     }));
+    setSavingRole(role);
+    setFeedback(null);
+
+    try {
+      await saveRolePermission(role, nextPerm, currentUser.uid);
+      setFeedback({
+        type: 'ok',
+        msg: `อัปเดตสิทธิ์ของบทบาท "${ROLE_META[role].labelTh}" อัตโนมัติใน Firebase เรียบร้อยแล้ว`,
+      });
+    } catch (err) {
+      setDraftMatrix((prev) => ({
+        ...prev,
+        [role]: prevPerm,
+      }));
+      setFeedback({
+        type: 'err',
+        msg: err instanceof Error ? err.message : 'ไม่สามารถบันทึกสิทธิ์อัตโนมัติได้',
+      });
+    } finally {
+      setSavingRole(null);
+    }
   }
 
   async function handleSaveRolePermissions(role: UserRole) {
@@ -204,7 +276,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       await onPermissionsUpdated();
       setFeedback({
         type: 'ok',
-        msg: `บันทึกตารางสิทธิ์ของบทบาท "${ROLE_META[role].labelTh}" เรียบร้อยแล้ว`,
+        msg: `ซิงก์ตารางสิทธิ์ของบทบาท "${ROLE_META[role].labelTh}" ลงฐานข้อมูลเรียบร้อยแล้ว`,
       });
     } catch (err) {
       setFeedback({
@@ -484,7 +556,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 <tfoot className="bg-slate-50 dark:bg-slate-800/70 border-t border-slate-200 dark:border-slate-800">
                   <tr>
                     <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
-                      กดบันทึกทีละบทบาทเพื่อปรับใช้ทันที
+                      ระบบบันทึกและอัปเดตลงฐานข้อมูล Firebase อัตโนมัติทันทีเมื่อคลิกเปลี่ยนสิทธิ์
                     </td>
                     {ROLE_ORDER.map((role) => (
                       <td key={role} className="px-3 py-3 text-center">
@@ -494,7 +566,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                           onClick={() => handleSaveRolePermissions(role)}
                           className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 dark:bg-emerald-600 rounded-md hover:bg-emerald-800 dark:hover:bg-emerald-500 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                         >
-                          {savingRole === role ? 'กำลังบันทึก...' : 'บันทึกสิทธิ์'}
+                          {savingRole === role ? 'กำลังบันทึก...' : 'ซิงก์สิทธิ์'}
                         </button>
                       </td>
                     ))}

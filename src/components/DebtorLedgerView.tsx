@@ -687,6 +687,13 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       const res = await importOfficialOct69Data(currentUser, debtors, payments, {
         markSentinel: currentUser.role === 'admin',
       });
+      if (currentUser.role === 'admin' || currentUser.role === 'insurance_head') {
+        await syncAccountCodesToFirestore({
+          user: currentUser,
+          debtors,
+          payments,
+        });
+      }
       await onRefreshData();
       setFeedback({
         type: 'ok',
