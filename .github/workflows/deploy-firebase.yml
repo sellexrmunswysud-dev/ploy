@@ -1,0 +1,30 @@
+name: Deploy to Firebase Hosting & Firestore (ploy-d797f)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy_firebase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Deploy Hosting and Firestore rules to ploy-d797f
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PLOY_D797F }}
+          channelId: live
+          projectId: ploy-d797f

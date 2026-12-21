@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { resolvePublicAssetUrl } from '../data/officialAccounts';
 
 interface HospitalLogoProps {
   className?: string;
@@ -22,7 +23,7 @@ export const HospitalLogo: React.FC<HospitalLogoProps> = ({ className = 'w-11 h-
 
   return (
     <img
-      src="/assets/aistudio/Logo_SK_26693d5e.png"
+      src={resolvePublicAssetUrl('/assets/aistudio/Logo_SK_26693d5e.png')}
       alt="ตราโรงพยาบาลสังขละบุรี"
       referrerPolicy="no-referrer"
       onError={() => setImgError(true)}
