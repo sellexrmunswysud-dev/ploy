@@ -768,6 +768,7 @@ function HospitalApp() {
               currentUser={{ ...userProfile, role: effectiveRole }}
               permissions={effectivePermissions}
               selectedMonth={selectedMonth}
+              onSelectMonth={setSelectedMonth}
               openCreateSignal={openCreateSignal}
               onRefreshData={refreshAuxiliaryData}
             />

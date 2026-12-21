@@ -14,10 +14,12 @@ import {
   RolePermission,
   UserProfile,
 } from '../types';
+import { computeChartOfAccounts } from '../utils/chartOfAccounts';
 import {
   downloadCsv,
   formatCurrency,
   formatThaiMonth,
+  getAllYearMonthOptions,
   getCurrentMonthEndLabel,
   getPrevMonthEndLabel,
   getTodayIsoDate,
@@ -32,10 +34,6 @@ interface MonthlyPdfReportViewProps {
   currentUser: UserProfile;
   permissions: RolePermission;
   onRefreshData: () => Promise<void>;
-}
-
-function isSeededOct69DebtorId(id: string): boolean {
-  return id.startsWith('deb_oct69_');
 }
 
 export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
@@ -55,11 +53,11 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
   const [savingSignoff, setSavingSignoff] = useState(false);
 
   const monthOptions = useMemo(() => {
-    const set = new Set<string>(['2026-10', '2026-11', '2026-12', getTodayIsoDate().slice(0, 7)]);
-    debtors.forEach((d) => set.add(d.fiscalMonth));
-    payments.forEach((p) => set.add(p.fiscalMonth));
-    return Array.from(set).sort().reverse();
-  }, [debtors, payments]);
+    return getAllYearMonthOptions(selectedMonth, [
+      ...debtors.map((d) => d.fiscalMonth),
+      ...payments.map((p) => p.fiscalMonth),
+    ]);
+  }, [debtors, payments, selectedMonth]);
 
   const currentSignoff: ReportSignoff = useMemo(() => {
     const existing = signoffs[selectedMonth];
@@ -94,112 +92,14 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
     currentSignoff.directorSubtitle
   );
 
-  // Compute all 52 rows matching the attached official PDF format
+  // Compute all 52 rows matching the attached official PDF format (live-synced with Debtor Ledger CRUD & attachments)
   const reportData = useMemo(() => {
-    const includeOfficialOctBaseline = dataSourceMode === 'official_plus_live';
-
-    const rows = OFFICIAL_ACCOUNTS.map((acc) => {
-      // If includeOfficialOctBaseline is true:
-      // - For 2026-10: opening = openingBalanceSep2569, new = pdfOctNew + non-seed live debtors in 2026-10, paid = pdfOctPaid + non-seed live payments in 2026-10
-      // - For months > 2026-10: opening rolls forward from pdfOctClosing + prior live movements after 2026-10
-      let opening = acc.openingBalanceSep2569;
-      let monthlyNew = 0;
-      let monthlyPaid = 0;
-
-      if (includeOfficialOctBaseline && selectedMonth === '2026-10') {
-        const extraDebtors = debtors.filter(
-          (d) =>
-            d.accountCode === acc.code &&
-            d.fiscalMonth === '2026-10' &&
-            !isSeededOct69DebtorId(d.id)
-        );
-        const extraPayments = payments.filter(
-          (p) =>
-            p.accountCode === acc.code &&
-            p.fiscalMonth === '2026-10' &&
-            !isSeededOct69DebtorId(p.debtorId)
-        );
-        monthlyNew = acc.pdfOctNew + extraDebtors.reduce((s, d) => s + d.amount, 0);
-        monthlyPaid = acc.pdfOctPaid + extraPayments.reduce((s, p) => s + p.amount, 0);
-      } else if (includeOfficialOctBaseline && selectedMonth > '2026-10') {
-        const prevExtraDebtors = debtors.filter(
-          (d) =>
-            d.accountCode === acc.code &&
-            ((d.fiscalMonth === '2026-10' && !isSeededOct69DebtorId(d.id)) ||
-              (d.fiscalMonth > '2026-10' && d.fiscalMonth < selectedMonth))
-        );
-        const prevExtraPayments = payments.filter(
-          (p) =>
-            p.accountCode === acc.code &&
-            ((p.fiscalMonth === '2026-10' && !isSeededOct69DebtorId(p.debtorId)) ||
-              (p.fiscalMonth > '2026-10' && p.fiscalMonth < selectedMonth))
-        );
-        opening =
-          acc.pdfOctClosing +
-          prevExtraDebtors.reduce((s, d) => s + d.amount, 0) -
-          prevExtraPayments.reduce((s, p) => s + p.amount, 0);
-
-        monthlyNew = debtors
-          .filter((d) => d.accountCode === acc.code && d.fiscalMonth === selectedMonth)
-          .reduce((s, d) => s + d.amount, 0);
-        monthlyPaid = payments
-          .filter((p) => p.accountCode === acc.code && p.fiscalMonth === selectedMonth)
-          .reduce((s, p) => s + p.amount, 0);
-      } else {
-        // Pure Live Firestore Ledger mode (starting from Sep 30, 2569 opening balance)
-        const prevDebtors = debtors.filter(
-          (d) => d.accountCode === acc.code && d.fiscalMonth < selectedMonth
-        );
-        const prevPayments = payments.filter(
-          (p) => p.accountCode === acc.code && p.fiscalMonth < selectedMonth
-        );
-        opening =
-          acc.openingBalanceSep2569 +
-          prevDebtors.reduce((s, d) => s + d.amount, 0) -
-          prevPayments.reduce((s, p) => s + p.amount, 0);
-
-        monthlyNew = debtors
-          .filter((d) => d.accountCode === acc.code && d.fiscalMonth === selectedMonth)
-          .reduce((s, d) => s + d.amount, 0);
-        monthlyPaid = payments
-          .filter((p) => p.accountCode === acc.code && p.fiscalMonth === selectedMonth)
-          .reduce((s, p) => s + p.amount, 0);
-      }
-
-      const closing = Number((opening + monthlyNew - monthlyPaid).toFixed(2));
-      return {
-        ...acc,
-        opening,
-        monthlyNew,
-        monthlyPaid,
-        closing,
-      };
+    return computeChartOfAccounts({
+      debtors,
+      payments,
+      selectedMonth,
+      mode: dataSourceMode,
     });
-
-    const group1 = rows.filter((r) => r.groupCode === '1102050101');
-    const group2 = rows.filter((r) => r.groupCode === '1102050102');
-
-    const sumGroup = (list: typeof rows) =>
-      list.reduce(
-        (acc, r) => ({
-          opening: acc.opening + r.opening,
-          monthlyNew: acc.monthlyNew + r.monthlyNew,
-          monthlyPaid: acc.monthlyPaid + r.monthlyPaid,
-          closing: acc.closing + r.closing,
-        }),
-        { opening: 0, monthlyNew: 0, monthlyPaid: 0, closing: 0 }
-      );
-
-    const group1Total = sumGroup(group1);
-    const group2Total = sumGroup(group2);
-    const grandTotal = {
-      opening: group1Total.opening + group2Total.opening,
-      monthlyNew: group1Total.monthlyNew + group2Total.monthlyNew,
-      monthlyPaid: group1Total.monthlyPaid + group2Total.monthlyPaid,
-      closing: group1Total.closing + group2Total.closing,
-    };
-
-    return { group1, group2, group1Total, group2Total, grandTotal };
   }, [debtors, payments, selectedMonth, dataSourceMode]);
 
   function openEditSignatories() {

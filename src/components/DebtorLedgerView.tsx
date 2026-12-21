@@ -5,10 +5,13 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Layers,
   Link2,
+  ListChecks,
   Paperclip,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -33,6 +36,7 @@ import {
   importOfficialOct69Data,
   listDebtorAttachments,
   recordPayment,
+  syncAccountCodesToFirestore,
   updateDebtor,
 } from '../services/firestoreService';
 import {
@@ -43,12 +47,14 @@ import {
   RolePermission,
   UserProfile,
 } from '../types';
+import { computeChartOfAccounts } from '../utils/chartOfAccounts';
 import {
   downloadCsv,
   formatCurrency,
   formatFileSize,
   formatThaiDate,
   formatThaiMonth,
+  getAllYearMonthOptions,
   getTodayIsoDate,
   processAttachmentFile,
 } from '../utils/formatters';
@@ -59,6 +65,7 @@ interface DebtorLedgerViewProps {
   currentUser: UserProfile;
   permissions: RolePermission;
   selectedMonth: string;
+  onSelectMonth?: (month: string) => void;
   openCreateSignal: number;
   onRefreshData: () => Promise<void>;
 }
@@ -76,13 +83,17 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
   currentUser,
   permissions,
   selectedMonth,
+  onSelectMonth,
   openCreateSignal,
   onRefreshData,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [monthFilter, setMonthFilter] = useState<string>('all');
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [accountFilter, setAccountFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [viewMode, setViewMode] = useState<'ledger' | 'chart'>('ledger');
+  const [syncingChart, setSyncingChart] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
 
   // Add/Edit Modal state
@@ -142,10 +153,39 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
   }, [openCreateSignal]);
 
   const monthOptions = useMemo(() => {
-    const set = new Set<string>([selectedMonth, '2026-10', getTodayIsoDate().slice(0, 7)]);
-    debtors.forEach((d) => set.add(d.fiscalMonth));
-    return Array.from(set).sort().reverse();
-  }, [debtors, selectedMonth]);
+    return getAllYearMonthOptions(selectedMonth, [
+      ...debtors.map((d) => d.fiscalMonth),
+      ...payments.map((p) => p.fiscalMonth),
+      ...(monthFilter !== 'all' ? [monthFilter] : []),
+    ]);
+  }, [debtors, payments, selectedMonth, monthFilter]);
+
+  const chartOfAccounts = useMemo(() => {
+    return computeChartOfAccounts({
+      debtors,
+      payments,
+      selectedMonth: monthFilter,
+      mode: 'official_plus_live',
+    });
+  }, [debtors, payments, monthFilter]);
+
+  const filteredChartGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const matchRow = (r: (typeof chartOfAccounts.rows)[number]) => {
+      if (groupFilter !== 'all' && r.groupCode !== groupFilter) return false;
+      if (accountFilter !== 'all' && r.code !== accountFilter) return false;
+      if (!q) return true;
+      return (
+        r.code.toLowerCase().includes(q) ||
+        r.name.toLowerCase().includes(q) ||
+        r.defaultNote.toLowerCase().includes(q)
+      );
+    };
+    return {
+      group1: chartOfAccounts.group1.filter(matchRow),
+      group2: chartOfAccounts.group2.filter(matchRow),
+    };
+  }, [chartOfAccounts, groupFilter, accountFilter, searchQuery]);
 
   const filteredDebtors = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -153,6 +193,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       .filter((d) => {
         if (monthFilter !== 'all' && d.fiscalMonth !== monthFilter) return false;
         if (groupFilter !== 'all' && d.groupCode !== groupFilter) return false;
+        if (accountFilter !== 'all' && d.accountCode !== accountFilter) return false;
         if (statusFilter !== 'all' && d.status !== statusFilter) return false;
         if (!q) return true;
         return (
@@ -164,7 +205,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
         );
       })
       .sort((a, b) => b.recordDate.localeCompare(a.recordDate));
-  }, [debtors, monthFilter, groupFilter, statusFilter, searchQuery]);
+  }, [debtors, monthFilter, groupFilter, accountFilter, statusFilter, searchQuery]);
 
   const totals = useMemo(() => {
     return filteredDebtors.reduce(
@@ -177,15 +218,43 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
     );
   }, [filteredDebtors]);
 
-  function openNewModal() {
+  function getDefaultRecordDateForFilter(): string {
+    const today = getTodayIsoDate();
+    if (monthFilter !== 'all') {
+      if (today.startsWith(monthFilter)) return today;
+      return `${monthFilter}-01`;
+    }
+    return today;
+  }
+
+  async function syncAccountCodesSafe(
+    accountCodes: string[],
+    nextDebtors: DebtorRecord[],
+    nextPayments: PaymentRecord[] = payments
+  ) {
+    if (currentUser.role !== 'admin' && currentUser.role !== 'insurance_head') {
+      return;
+    }
+    await syncAccountCodesToFirestore({
+      user: currentUser,
+      debtors: nextDebtors,
+      payments: nextPayments,
+      accountCodes,
+    });
+  }
+
+  function openNewModal(presetAccountCode?: string) {
     setEditingDebtor(null);
     const nextNum = String(debtors.length + 1).padStart(3, '0');
-    const today = getTodayIsoDate();
-    const ym = today.slice(2, 4) + today.slice(5, 7);
+    const defaultDate = getDefaultRecordDateForFilter();
+    const ym = defaultDate.slice(2, 4) + defaultDate.slice(5, 7);
     setFormDocNumber(`AR-${ym}-${nextNum}`);
-    setFormRecordDate(today);
+    setFormRecordDate(defaultDate);
     setFormDueDate('');
-    setFormAccountCode(OFFICIAL_ACCOUNTS[5].code);
+    setFormAccountCode(
+      presetAccountCode ||
+        (accountFilter !== 'all' ? accountFilter : OFFICIAL_ACCOUNTS[5].code)
+    );
     setFormDebtorName('');
     setFormHnOrRef('');
     setFormAmount('');
@@ -217,6 +286,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
     setFeedback(null);
     try {
       if (editingDebtor) {
+        const acct = OFFICIAL_ACCOUNTS.find((a) => a.code === formAccountCode);
         await updateDebtor(
           editingDebtor.id,
           editingDebtor,
@@ -232,7 +302,35 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
           },
           currentUser
         );
-        setFeedback({ type: 'ok', msg: `แก้ไขรายการ ${formDocNumber} เรียบร้อยแล้ว` });
+        const nextBalance = Number((numAmount - (editingDebtor.paidAmount || 0)).toFixed(2));
+        const nextDebtors = debtors.map((item) =>
+          item.id === editingDebtor.id
+            ? {
+                ...item,
+                docNumber: formDocNumber.trim(),
+                recordDate: formRecordDate,
+                fiscalMonth: formRecordDate.slice(0, 7),
+                accountCode: formAccountCode,
+                accountName: acct?.name || item.accountName,
+                groupCode: acct?.groupCode || item.groupCode,
+                debtorName: formDebtorName.trim(),
+                hnOrRef: formHnOrRef.trim(),
+                amount: numAmount,
+                balance: nextBalance,
+                dueDate: formDueDate,
+                note: formNote.trim(),
+              }
+            : item
+        );
+        const touchedCodes =
+          editingDebtor.accountCode === formAccountCode
+            ? [formAccountCode]
+            : [editingDebtor.accountCode, formAccountCode];
+        await syncAccountCodesSafe(touchedCodes, nextDebtors);
+        setFeedback({
+          type: 'ok',
+          msg: `แก้ไขรายการ ${formDocNumber} และปรับปรุงผังบัญชี 52 รหัสเรียบร้อยแล้ว`,
+        });
         setShowDebtorModal(false);
         await onRefreshData();
       } else {
@@ -249,33 +347,37 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
           },
           currentUser
         );
-        setFeedback({ type: 'ok', msg: `บันทึกบัญชีลูกหนี้ ${formDocNumber} เรียบร้อยแล้ว` });
+        const acct = OFFICIAL_ACCOUNTS.find((a) => a.code === formAccountCode);
+        const createdPreview: DebtorRecord = {
+          id: newId,
+          docNumber: formDocNumber.trim(),
+          recordDate: formRecordDate,
+          fiscalMonth: formRecordDate.slice(0, 7),
+          accountCode: formAccountCode,
+          accountName: acct?.name || '',
+          groupCode: acct?.groupCode || '1102050101',
+          debtorName: formDebtorName.trim(),
+          hnOrRef: formHnOrRef.trim(),
+          amount: numAmount,
+          paidAmount: 0,
+          balance: numAmount,
+          status: 'pending',
+          dueDate: formDueDate,
+          note: formNote.trim(),
+          attachmentCount: 0,
+          createdBy: currentUser.uid,
+          createdByName: currentUser.displayName,
+          updatedBy: currentUser.uid,
+        };
+        await syncAccountCodesSafe([formAccountCode], [...debtors, createdPreview]);
+        setFeedback({
+          type: 'ok',
+          msg: `บันทึกบัญชีลูกหนี้ ${formDocNumber} และปรับปรุงผังบัญชี 52 รหัสเรียบร้อยแล้ว`,
+        });
         setShowDebtorModal(false);
         await onRefreshData();
 
         if (openAttachAfter) {
-          const acct = OFFICIAL_ACCOUNTS.find((a) => a.code === formAccountCode);
-          const createdPreview: DebtorRecord = {
-            id: newId,
-            docNumber: formDocNumber.trim(),
-            recordDate: formRecordDate,
-            fiscalMonth: formRecordDate.slice(0, 7),
-            accountCode: formAccountCode,
-            accountName: acct?.name || '',
-            groupCode: acct?.groupCode || '1102050101',
-            debtorName: formDebtorName.trim(),
-            hnOrRef: formHnOrRef.trim(),
-            amount: numAmount,
-            paidAmount: 0,
-            balance: numAmount,
-            status: 'pending',
-            dueDate: formDueDate,
-            note: formNote.trim(),
-            attachmentCount: 0,
-            createdBy: currentUser.uid,
-            createdByName: currentUser.displayName,
-            updatedBy: currentUser.uid,
-          };
           await openAttachmentsModal(createdPreview);
         }
       }
@@ -314,7 +416,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
     setSavingPayment(true);
     setFeedback(null);
     try {
-      await recordPayment(
+      const paymentId = await recordPayment(
         paymentDebtor,
         {
           paymentDate: payDate,
@@ -325,9 +427,38 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
         },
         currentUser
       );
+      const nextPaid = Number(((paymentDebtor.paidAmount || 0) + amt).toFixed(2));
+      const nextBalance = Math.max(0, Number((paymentDebtor.amount - nextPaid).toFixed(2)));
+      const nextDebtors = debtors.map((item) =>
+        item.id === paymentDebtor.id
+          ? {
+              ...item,
+              paidAmount: nextPaid,
+              balance: nextBalance,
+              status: (nextBalance <= 0 ? 'paid' : 'partial') as DebtorStatus,
+            }
+          : item
+      );
+      const nextPayment: PaymentRecord = {
+        id: paymentId,
+        debtorId: paymentDebtor.id,
+        docNumber: paymentDebtor.docNumber,
+        accountCode: paymentDebtor.accountCode,
+        accountName: paymentDebtor.accountName,
+        debtorName: paymentDebtor.debtorName,
+        paymentDate: payDate,
+        fiscalMonth: payDate.slice(0, 7),
+        amount: amt,
+        receiptNumber: payReceipt.trim(),
+        paymentMethod: payMethod,
+        note: payNote.trim(),
+        recordedBy: currentUser.uid,
+        recordedByName: currentUser.displayName,
+      };
+      await syncAccountCodesSafe([paymentDebtor.accountCode], nextDebtors, [...payments, nextPayment]);
       setFeedback({
         type: 'ok',
-        msg: `บันทึกการรับชำระเงิน ฿${formatCurrency(amt)} สำหรับ ${paymentDebtor.docNumber} แล้ว`,
+        msg: `บันทึกการรับชำระเงิน ฿${formatCurrency(amt)} สำหรับ ${paymentDebtor.docNumber} และปรับปรุงผังบัญชีแล้ว`,
       });
       setPaymentDebtor(null);
       await onRefreshData();
@@ -395,6 +526,14 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       const updated = await listDebtorAttachments(attDebtor.id);
       setAttachments(updated);
       setAttDebtor({ ...attDebtor, attachmentCount: updated.length });
+      const nextDebtors = debtors.map((item) =>
+        item.id === attDebtor.id ? { ...item, attachmentCount: updated.length } : item
+      );
+      await syncAccountCodesSafe([attDebtor.accountCode], nextDebtors);
+      setFeedback({
+        type: 'ok',
+        msg: `อัปโหลดไฟล์แนบ "${file.name}" และปรับปรุงจำนวนเอกสารในผังบัญชีแล้ว`,
+      });
       await onRefreshData();
     } catch (err) {
       setFeedback({
@@ -431,6 +570,14 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       const updated = await listDebtorAttachments(attDebtor.id);
       setAttachments(updated);
       setAttDebtor({ ...attDebtor, attachmentCount: updated.length });
+      const nextDebtors = debtors.map((item) =>
+        item.id === attDebtor.id ? { ...item, attachmentCount: updated.length } : item
+      );
+      await syncAccountCodesSafe([attDebtor.accountCode], nextDebtors);
+      setFeedback({
+        type: 'ok',
+        msg: `เพิ่มลิงก์เอกสารแนบและปรับปรุงจำนวนเอกสารในผังบัญชีแล้ว`,
+      });
       await onRefreshData();
     } catch (err) {
       setFeedback({
@@ -455,6 +602,14 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       setAttachments(updated);
       setAttDebtor({ ...attDebtor, attachmentCount: updated.length });
       if (previewAtt?.id === att.id) setPreviewAtt(null);
+      const nextDebtors = debtors.map((item) =>
+        item.id === attDebtor.id ? { ...item, attachmentCount: updated.length } : item
+      );
+      await syncAccountCodesSafe([attDebtor.accountCode], nextDebtors);
+      setFeedback({
+        type: 'ok',
+        msg: `ลบไฟล์แนบและปรับปรุงจำนวนเอกสารในผังบัญชีแล้ว`,
+      });
       await onRefreshData();
     } catch (err) {
       setFeedback({
@@ -468,10 +623,13 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
     if (!deletingDebtor) return;
     setIsDeleting(true);
     try {
-      await deleteDebtor(deletingDebtor.id);
+      const target = deletingDebtor;
+      await deleteDebtor(target.id);
+      const nextDebtors = debtors.filter((item) => item.id !== target.id);
+      await syncAccountCodesSafe([target.accountCode], nextDebtors);
       setFeedback({
         type: 'ok',
-        msg: `ลบทะเบียนคุมลูกหนี้ ${deletingDebtor.docNumber} เรียบร้อยแล้ว`,
+        msg: `ลบทะเบียนคุมลูกหนี้ ${target.docNumber} และปรับปรุงผังบัญชี 52 รหัสเรียบร้อยแล้ว`,
       });
       setDeletingDebtor(null);
       await onRefreshData();
@@ -589,7 +747,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
           {permissions.canCreateDebtor && (
             <button
               type="button"
-              onClick={openNewModal}
+              onClick={() => openNewModal()}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
@@ -647,83 +805,373 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
         </div>
       )}
 
+      {/* View Mode Switcher & Live Chart Sync */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start">
+          <button
+            type="button"
+            onClick={() => setViewMode('ledger')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              viewMode === 'ledger'
+                ? 'bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-300 shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <ListChecks className="w-4 h-4" />
+            <span>รายการลูกหนี้ ({filteredDebtors.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('chart')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              viewMode === 'chart'
+                ? 'bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-300 shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            <span>ผังบัญชี 52 รหัส (เชื่อมโยงอัตโนมัติ)</span>
+          </button>
+        </div>
+
+        {(currentUser.role === 'admin' || currentUser.role === 'insurance_head') && (
+          <button
+            type="button"
+            disabled={syncingChart}
+            onClick={async () => {
+              setSyncingChart(true);
+              setFeedback(null);
+              try {
+                const count = await syncAccountCodesToFirestore({
+                  user: currentUser,
+                  debtors,
+                  payments,
+                });
+                setFeedback({
+                  type: 'ok',
+                  msg: `ซิงก์ผังบัญชีทั้งหมด ${count} รหัสลงฐานข้อมูลเรียบร้อยแล้ว`,
+                });
+              } catch (err) {
+                setFeedback({
+                  type: 'err',
+                  msg: err instanceof Error ? err.message : 'ไม่สามารถซิงก์ผังบัญชีได้',
+                });
+              } finally {
+                setSyncingChart(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 cursor-pointer whitespace-nowrap self-start sm:self-auto"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingChart ? 'animate-spin' : ''}`} />
+            <span>{syncingChart ? 'กำลังปรับผังบัญชี...' : 'ซิงก์ผังบัญชีลงฐานข้อมูล'}</span>
+          </button>
+        )}
+      </div>
+
       {/* Filter Toolbar */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 md:grid-cols-12 gap-3">
-        <div className="md:col-span-5 relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="ค้นหาเลขที่เอกสาร, ชื่อลูกหนี้, HN/Statement, รหัสสิทธิ..."
-            className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-          />
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div className="md:col-span-5 relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="ค้นหาเลขที่เอกสาร, ชื่อลูกหนี้, HN/Statement, รหัสสิทธิ..."
+              className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-700"
+            />
+          </div>
+
+          <div className="md:col-span-2">
+            <select
+              aria-label="เลือกเดือน"
+              value={monthFilter}
+              onChange={(e) => {
+                const next = e.target.value;
+                setMonthFilter(next);
+                if (next !== 'all' && onSelectMonth) {
+                  onSelectMonth(next);
+                }
+              }}
+              className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
+            >
+              <option value="all">ทุกเดือน (ทั้งปี)</option>
+              {monthOptions.map((m) => (
+                <option key={m} value={m}>
+                  {formatThaiMonth(m)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-3">
+            <select
+              aria-label="เลือกหมวดรหัสลูกหนี้"
+              value={groupFilter}
+              onChange={(e) => {
+                setGroupFilter(e.target.value);
+                setAccountFilter('all');
+              }}
+              className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
+            >
+              <option value="all">ทุกหมวดรหัสลูกหนี้</option>
+              <option value="1102050101">1102050101 · หน่วยงานภาครัฐ</option>
+              <option value="1102050102">1102050102 · บุคคลภายนอก</option>
+            </select>
+          </div>
+
+          <div className="md:col-span-2">
+            <select
+              aria-label="เลือกสถานะ"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
+            >
+              <option value="all">ทุกสถานะ</option>
+              <option value="pending">รอรับชำระ</option>
+              <option value="partial">ชำระบางส่วน</option>
+              <option value="paid">ชำระครบแล้ว</option>
+            </select>
+          </div>
         </div>
 
-        <div className="md:col-span-2">
-          <select
-            value={monthFilter}
-            onChange={(e) => setMonthFilter(e.target.value)}
-            className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-          >
-            <option value="all">ทุกเดือน</option>
-            {monthOptions.map((m) => (
-              <option key={m} value={m}>
-                {formatThaiMonth(m)}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="md:col-span-3">
-          <select
-            value={groupFilter}
-            onChange={(e) => setGroupFilter(e.target.value)}
-            className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-          >
-            <option value="all">ทุกหมวดรหัสลูกหนี้</option>
-            <option value="1102050101">1102050101 · หน่วยงานภาครัฐ</option>
-            <option value="1102050102">1102050102 · บุคคลภายนอก</option>
-          </select>
-        </div>
-
-        <div className="md:col-span-2">
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="w-full px-3 py-2 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-          >
-            <option value="all">ทุกสถานะ</option>
-            <option value="pending">รอรับชำระ</option>
-            <option value="partial">ชำระบางส่วน</option>
-            <option value="paid">ชำระครบแล้ว</option>
-          </select>
-        </div>
+        {accountFilter !== 'all' && (
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+            <span className="text-slate-600 dark:text-slate-300">
+              กำลังกรองเฉพาะรหัสบัญชี:{' '}
+              <strong className="font-mono-num text-emerald-800 dark:text-emerald-300">
+                {accountFilter}
+              </strong>{' '}
+              — {OFFICIAL_ACCOUNTS.find((a) => a.code === accountFilter)?.name || ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAccountFilter('all')}
+              className="text-emerald-700 dark:text-emerald-400 hover:underline font-medium cursor-pointer whitespace-nowrap"
+            >
+              แสดงทุกรหัส
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Summary Bar */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
         <div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">ยอดตั้งหนี้ตามตัวกรอง ({filteredDebtors.length} รายการ)</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {viewMode === 'chart'
+              ? `ยอดยกมา (${monthFilter === 'all' ? 'ณ 30 ก.ย. 69' : formatThaiMonth(monthFilter)})`
+              : `ยอดตั้งหนี้ตามตัวกรอง (${filteredDebtors.length} รายการ)`}
+          </p>
           <p className="text-base font-bold text-slate-900 dark:text-slate-100 font-mono-num mt-0.5">
-            ฿{formatCurrency(totals.amount)}
+            ฿{formatCurrency(viewMode === 'chart' ? chartOfAccounts.grandTotal.opening : totals.amount)}
           </p>
         </div>
+        {viewMode === 'chart' && (
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">ตั้งหนี้เพิ่มในงวด</p>
+            <p className="text-base font-bold text-sky-700 dark:text-sky-400 font-mono-num mt-0.5">
+              ฿{formatCurrency(chartOfAccounts.grandTotal.monthlyNew)}
+            </p>
+          </div>
+        )}
         <div>
-          <p className="text-xs text-slate-500 dark:text-slate-400">รับชำระแล้วสะสม</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">รับชำระแล้ว</p>
           <p className="text-base font-bold text-emerald-700 dark:text-emerald-400 font-mono-num mt-0.5">
-            ฿{formatCurrency(totals.paid)}
+            ฿{formatCurrency(viewMode === 'chart' ? chartOfAccounts.grandTotal.monthlyPaid : totals.paid)}
           </p>
         </div>
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">ยอดลูกหนี้คงเหลือสุทธิ</p>
           <p className="text-base font-bold text-slate-900 dark:text-slate-100 font-mono-num mt-0.5">
-            ฿{formatCurrency(totals.balance)}
+            ฿{formatCurrency(viewMode === 'chart' ? chartOfAccounts.grandTotal.closing : totals.balance)}
           </p>
         </div>
+        {viewMode === 'ledger' && (
+          <div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">เอกสารแนบในตัวกรอง</p>
+            <p className="text-base font-bold text-slate-900 dark:text-slate-100 font-mono-num mt-0.5">
+              {filteredDebtors.reduce((s, d) => s + (d.attachmentCount || 0), 0)} ไฟล์
+            </p>
+          </div>
+        )}
       </div>
 
+      {/* Chart of Accounts 52-Code Live Table */}
+      {viewMode === 'chart' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                ผังบัญชีลูกหนี้ 52 รหัส ·{' '}
+                {monthFilter === 'all' ? 'สรุปรวมทุกเดือน' : `ประจำเดือน ${formatThaiMonth(monthFilter)}`}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                ยอดเงินและจำนวนเอกสารแนบจะอัปเดตอัตโนมัติทุกครั้งที่มีการเพิ่ม แก้ไข ลบ รับชำระ หรือแนบไฟล์
+              </p>
+            </div>
+            <span className="text-xs font-mono-num text-slate-600 dark:text-slate-300 whitespace-nowrap">
+              รวมเอกสารแนบ {chartOfAccounts.grandTotal.attachmentCount} ไฟล์
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs sm:text-sm">
+              <thead className="bg-slate-50 dark:bg-slate-800/70 text-xs text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="text-center font-semibold px-3 py-2.5 w-12">ลำดับ</th>
+                  <th className="text-left font-semibold px-3 py-2.5 whitespace-nowrap">รหัส / ประเภทสิทธิลูกหนี้</th>
+                  <th className="text-right font-semibold px-3 py-2.5 whitespace-nowrap">ยอดยกมา</th>
+                  <th className="text-right font-semibold px-3 py-2.5 whitespace-nowrap">ตั้งหนี้ในงวด</th>
+                  <th className="text-right font-semibold px-3 py-2.5 whitespace-nowrap">รับชำระในงวด</th>
+                  <th className="text-right font-semibold px-3 py-2.5 whitespace-nowrap">คงเหลือยกไป</th>
+                  <th className="text-center font-semibold px-3 py-2.5 whitespace-nowrap">รายการ / ไฟล์แนบ</th>
+                  <th className="text-right font-semibold px-3 py-2.5 whitespace-nowrap">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {[
+                  { label: GROUP_1_LABEL, rows: filteredChartGroups.group1, total: chartOfAccounts.group1Total },
+                  { label: GROUP_2_LABEL, rows: filteredChartGroups.group2, total: chartOfAccounts.group2Total },
+                ].map((section) => (
+                  <React.Fragment key={section.label}>
+                    {section.rows.length > 0 && (
+                      <tr className="bg-slate-100/80 dark:bg-slate-800/80 font-semibold text-slate-900 dark:text-slate-100">
+                        <td className="px-3 py-2 text-xs" colSpan={8}>
+                          {section.label}
+                        </td>
+                      </tr>
+                    )}
+                    {section.rows.map((row) => (
+                      <tr
+                        key={row.code}
+                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="px-3 py-2 text-center font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                          {row.seq}
+                        </td>
+                        <td className="px-3 py-2 min-w-[240px]">
+                          <p className="font-mono-num text-xs text-slate-500 dark:text-slate-400">
+                            {row.code}
+                          </p>
+                          <p className="text-xs text-slate-900 dark:text-slate-100 mt-0.5">
+                            {row.name}
+                          </p>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {formatCurrency(row.opening)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-xs text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                          {row.monthlyNew !== 0 ? formatCurrency(row.monthlyNew) : '-'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-xs text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          {row.monthlyPaid !== 0 ? formatCurrency(row.monthlyPaid) : '-'}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {formatCurrency(row.closing)}
+                        </td>
+                        <td className="px-3 py-2 text-center whitespace-nowrap font-mono-num text-xs">
+                          <span className="text-slate-700 dark:text-slate-300">
+                            {monthFilter === 'all' ? row.recordCount : row.monthRecordCount} รายการ
+                          </span>
+                          <span className="text-slate-300 dark:text-slate-600 mx-1.5">·</span>
+                          <span
+                            className={
+                              (monthFilter === 'all' ? row.attachmentCount : row.monthAttachmentCount) > 0
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }
+                          >
+                            {monthFilter === 'all' ? row.attachmentCount : row.monthAttachmentCount} แนบ
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAccountFilter(row.code);
+                                setViewMode('ledger');
+                              }}
+                              className="px-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                            >
+                              ดูรายการ
+                            </button>
+                            {permissions.canCreateDebtor && (
+                              <button
+                                type="button"
+                                onClick={() => openNewModal(row.code)}
+                                className="px-2 py-1 text-xs font-medium text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/60 cursor-pointer"
+                              >
+                                + เพิ่ม
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                    {section.rows.length > 0 && (
+                      <tr className="bg-amber-50/60 dark:bg-amber-950/30 font-bold text-slate-900 dark:text-slate-100 text-xs">
+                        <td className="px-3 py-2 text-center" colSpan={2}>
+                          รวมหมวด {section.label}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num whitespace-nowrap">
+                          {formatCurrency(section.total.opening)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num whitespace-nowrap">
+                          {formatCurrency(section.total.monthlyNew)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num whitespace-nowrap">
+                          {formatCurrency(section.total.monthlyPaid)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono-num whitespace-nowrap">
+                          {formatCurrency(section.total.closing)}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono-num whitespace-nowrap">
+                          {monthFilter === 'all' ? section.total.recordCount : section.total.monthRecordCount} รายการ ·{' '}
+                          {monthFilter === 'all' ? section.total.attachmentCount : section.total.monthAttachmentCount} แนบ
+                        </td>
+                        <td className="px-3 py-2" />
+                      </tr>
+                    )}
+                  </React.Fragment>
+                ))}
+                <tr className="bg-slate-100 dark:bg-slate-800 font-bold text-slate-900 dark:text-slate-100 text-xs">
+                  <td className="px-3 py-2.5 text-center" colSpan={2}>
+                    รวมทั้งหมด (52 รหัส)
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num whitespace-nowrap">
+                    {formatCurrency(chartOfAccounts.grandTotal.opening)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num whitespace-nowrap">
+                    {formatCurrency(chartOfAccounts.grandTotal.monthlyNew)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num whitespace-nowrap">
+                    {formatCurrency(chartOfAccounts.grandTotal.monthlyPaid)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono-num whitespace-nowrap">
+                    {formatCurrency(chartOfAccounts.grandTotal.closing)}
+                  </td>
+                  <td className="px-3 py-2.5 text-center font-mono-num whitespace-nowrap">
+                    {monthFilter === 'all'
+                      ? chartOfAccounts.grandTotal.recordCount
+                      : chartOfAccounts.grandTotal.monthRecordCount}{' '}
+                    รายการ ·{' '}
+                    {monthFilter === 'all'
+                      ? chartOfAccounts.grandTotal.attachmentCount
+                      : chartOfAccounts.grandTotal.monthAttachmentCount}{' '}
+                    แนบ
+                  </td>
+                  <td className="px-3 py-2.5" />
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Debtor Ledger Table */}
+      {viewMode === 'ledger' && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         {filteredDebtors.length === 0 ? (
           <div className="p-12 text-center">
@@ -856,6 +1304,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Modal 1: Create / Edit Debtor */}
       {showDebtorModal && (

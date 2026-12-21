@@ -180,6 +180,34 @@ export function getTodayIsoDate(): string {
   return `${y}-${m}-${d}`;
 }
 
+export function getAllYearMonthOptions(
+  selectedMonth: string,
+  extraMonths: string[] = []
+): string[] {
+  const years = new Set<number>([2026]);
+  const todayYear = Number(getTodayIsoDate().slice(0, 4));
+  if (todayYear >= 2000 && todayYear <= 2100) years.add(todayYear);
+
+  const selectedYear = Number(selectedMonth.slice(0, 4));
+  if (selectedYear >= 2000 && selectedYear <= 2100) years.add(selectedYear);
+
+  extraMonths.forEach((m) => {
+    if (m && m.length >= 4) {
+      const y = Number(m.slice(0, 4));
+      if (y >= 2000 && y <= 2100) years.add(y);
+    }
+  });
+
+  const sortedYears = Array.from(years).sort((a, b) => b - a);
+  const options: string[] = [];
+  for (const year of sortedYears) {
+    for (let month = 1; month <= 12; month += 1) {
+      options.push(`${year}-${String(month).padStart(2, '0')}`);
+    }
+  }
+  return options;
+}
+
 export function getDaysOverdue(recordDate: string, dueDate?: string): number {
   const refDateStr = dueDate && dueDate.length === 10 ? dueDate : recordDate;
   if (!refDateStr || refDateStr.length !== 10) return 0;

@@ -34,6 +34,7 @@ import {
   UserRole,
   UserStatus,
 } from '../types';
+import { computeChartOfAccounts, getAccountCodeDocId } from '../utils/chartOfAccounts';
 import { formatThaiMonth } from '../utils/formatters';
 
 function sanitizeId(prefix: string): string {
@@ -857,6 +858,67 @@ export async function seedSampleHospitalData(user: UserProfile): Promise<boolean
 
   await importOfficialOct69Data(user, [], [], { markSentinel: true });
   return true;
+}
+
+export async function syncAccountCodesToFirestore(params: {
+  user: UserProfile;
+  debtors: DebtorRecord[];
+  payments: PaymentRecord[];
+  accountCodes?: string[];
+}): Promise<number> {
+  const { user, debtors, payments, accountCodes } = params;
+  if (user.role !== 'admin' && user.role !== 'insurance_head') {
+    return 0;
+  }
+
+  const chart = computeChartOfAccounts({
+    debtors,
+    payments,
+    selectedMonth: 'all',
+    mode: 'official_plus_live',
+  });
+
+  const codeFilter =
+    accountCodes && accountCodes.length > 0 ? new Set(accountCodes) : null;
+  const targets = codeFilter
+    ? chart.rows.filter((r) => codeFilter.has(r.code))
+    : chart.rows;
+
+  if (targets.length === 0) return 0;
+
+  const CHUNK_SIZE = 15;
+  let synced = 0;
+
+  for (let i = 0; i < targets.length; i += CHUNK_SIZE) {
+    const chunk = targets.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+
+    for (const row of chunk) {
+      const docId = getAccountCodeDocId(row.code);
+      const baseNote = row.defaultNote ? `${row.defaultNote} | ` : '';
+      const summaryNote = `${baseNote}รายการ ${row.recordCount} / ไฟล์แนบ ${row.attachmentCount}`;
+      batch.set(doc(db, 'account_codes', docId), {
+        seq: row.seq,
+        code: clampStr(row.code, 30),
+        groupCode: row.groupCode,
+        groupName: clampStr(row.groupName, 120),
+        name: clampStr(row.name, 200),
+        openingBalance: Math.max(0, Number(row.closing.toFixed(2))),
+        defaultNote: clampStr(summaryNote, 120),
+        updatedAt: serverTimestamp(),
+      });
+      synced += 1;
+    }
+
+    try {
+      await batch.commit();
+    } catch (error) {
+      // Non-fatal: live chart of accounts in the UI always reflects Firestore debtors/payments
+      console.warn('Sync account_codes skipped:', error);
+    }
+  }
+
+  return synced;
 }
 
 export function buildPaymentsQuery(limitCount = 200) {

@@ -9,13 +9,17 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import { OFFICIAL_ACCOUNTS } from '../data/officialAccounts';
 import { DebtorRecord, PaymentRecord, RolePermission } from '../types';
+import {
+  computeChartOfAccounts,
+  getEffectiveDebtorNewAmount,
+} from '../utils/chartOfAccounts';
 import {
   downloadCsv,
   formatCurrency,
   formatThaiDate,
   formatThaiMonth,
+  getAllYearMonthOptions,
   getDaysOverdue,
   getTodayIsoDate,
 } from '../utils/formatters';
@@ -68,11 +72,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [showOverdueModal, setShowOverdueModal] = useState(false);
 
   const monthOptions = useMemo(() => {
-    const set = new Set<string>(['2026-10', '2026-11', '2026-12', getTodayIsoDate().slice(0, 7)]);
-    debtors.forEach((d) => set.add(d.fiscalMonth));
-    payments.forEach((p) => set.add(p.fiscalMonth));
-    return Array.from(set).sort().reverse();
-  }, [debtors, payments]);
+    return getAllYearMonthOptions(selectedMonth, [
+      ...debtors.map((d) => d.fiscalMonth),
+      ...payments.map((p) => p.fiscalMonth),
+    ]);
+  }, [debtors, payments, selectedMonth]);
 
   // 30+ Days Overdue Debtors List
   const overdue30List = useMemo(() => {
@@ -118,51 +122,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [debtors]);
 
   const stats = useMemo(() => {
-    const baseSepOpening = OFFICIAL_ACCOUNTS.reduce(
-      (sum, acc) => sum + acc.openingBalanceSep2569,
-      0
+    const chart = computeChartOfAccounts({
+      debtors,
+      payments,
+      selectedMonth,
+      mode: 'official_plus_live',
+    });
+
+    const openingBalance = chart.grandTotal.opening;
+    const monthlyNewAmount = chart.grandTotal.monthlyNew;
+    const monthlyPaidAmount = chart.grandTotal.monthlyPaid;
+    const totalOutstanding = chart.grandTotal.closing;
+
+    const monthDebtors = debtors.filter(
+      (d) => d.fiscalMonth === selectedMonth && d.status !== 'cancelled'
     );
-
-    const debtorsUpToPrevMonth = debtors.filter((d) => d.fiscalMonth < selectedMonth);
-    const paymentsUpToPrevMonth = payments.filter((p) => p.fiscalMonth < selectedMonth);
-
-    const openingBalance =
-      baseSepOpening +
-      debtorsUpToPrevMonth.reduce((s, d) => s + d.amount, 0) -
-      paymentsUpToPrevMonth.reduce((s, p) => s + p.amount, 0);
-
-    const monthDebtors = debtors.filter((d) => d.fiscalMonth === selectedMonth);
     const monthPayments = payments.filter((p) => p.fiscalMonth === selectedMonth);
 
-    const monthlyNewAmount = monthDebtors.reduce((s, d) => s + d.amount, 0);
-    const monthlyPaidAmount = monthPayments.reduce((s, p) => s + p.amount, 0);
-    const totalOutstanding = openingBalance + monthlyNewAmount - monthlyPaidAmount;
-
     // Closing balance per official account
-    const allAccountBalances = OFFICIAL_ACCOUNTS.map((acc) => {
-      const prevAdd = debtors
-        .filter((d) => d.accountCode === acc.code && d.fiscalMonth < selectedMonth)
-        .reduce((s, d) => s + d.amount, 0);
-      const prevPay = payments
-        .filter((p) => p.accountCode === acc.code && p.fiscalMonth < selectedMonth)
-        .reduce((s, p) => s + p.amount, 0);
-      const curAdd = monthDebtors
-        .filter((d) => d.accountCode === acc.code)
-        .reduce((s, d) => s + d.amount, 0);
-      const curPay = monthPayments
-        .filter((p) => p.accountCode === acc.code)
-        .reduce((s, p) => s + p.amount, 0);
-      const closing = Math.max(
-        0,
-        acc.openingBalanceSep2569 + prevAdd - prevPay + curAdd - curPay
-      );
-      return {
-        code: acc.code,
-        groupCode: acc.groupCode,
-        name: acc.name,
-        closing,
-      };
-    });
+    const allAccountBalances = chart.rows.map((acc) => ({
+      code: acc.code,
+      groupCode: acc.groupCode,
+      name: acc.name,
+      closing: Math.max(0, acc.closing),
+    }));
 
     // Scheme classification for Donut Chart
     const schemeTotals = {
@@ -298,12 +281,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       });
 
     debtors
-      .filter((d) => d.fiscalMonth === selectedMonth)
+      .filter((d) => d.fiscalMonth === selectedMonth && d.status !== 'cancelled')
       .forEach((d) => {
         const cur = map.get(d.recordDate) || { paid: 0, billed: 0, count: 0 };
         map.set(d.recordDate, {
           ...cur,
-          billed: cur.billed + d.amount,
+          billed: cur.billed + Math.max(0, getEffectiveDebtorNewAmount(d)),
         });
       });
 
