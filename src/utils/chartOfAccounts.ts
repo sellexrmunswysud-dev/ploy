@@ -50,21 +50,34 @@ OFFICIAL_ACCOUNTS.forEach((acc) => {
   OFFICIAL_BY_SEED_ID.set(getSeededOct69DebtorId(acc.code), acc);
 });
 
+const OPENING_REF_REGEX = /ยกมา\s+([0-9,]+(?:\.[0-9]{1,2})?)/;
+
 /**
- * Returns the opening-balance portion embedded inside a real imported `deb_oct69_*` Firestore record.
- * Non-seeded records return 0.
+ * Returns the opening-balance portion embedded inside a real imported monthly summary record
+ * (either `deb_oct69_*` or any record whose `hnOrRef` stores `ยกมา X,XXX.XX`).
+ * Regular transaction records return 0.
  */
 export function getDebtorOpeningPart(debtor: DebtorRecord): number {
+  const totalAmount = Math.max(0, Number(debtor.amount || 0));
   const origSeedAcc = OFFICIAL_BY_SEED_ID.get(debtor.id);
   if (origSeedAcc) {
-    return Math.max(0, Math.min(Number(debtor.amount || 0), origSeedAcc.openingBalanceSep2569));
+    return Math.min(totalAmount, origSeedAcc.openingBalanceSep2569);
+  }
+  if (debtor.hnOrRef) {
+    const match = debtor.hnOrRef.match(OPENING_REF_REGEX);
+    if (match && match[1]) {
+      const parsed = Number(match[1].replace(/,/g, ''));
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.min(totalAmount, Number(parsed.toFixed(2)));
+      }
+    }
   }
   return 0;
 }
 
 /**
  * Returns the portion of a debtor's `amount` that counts as new debt movement
- * (excluding the September 30, 2569 opening balance already baked into `deb_oct69_*` imports).
+ * (excluding the opening balance already embedded in monthly summary imports).
  */
 export function getEffectiveDebtorNewAmount(debtor: DebtorRecord): number {
   const openingPart = getDebtorOpeningPart(debtor);

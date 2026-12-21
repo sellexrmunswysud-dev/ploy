@@ -929,23 +929,73 @@ export async function importDebtorsFromRows(
     accountCode: string;
     debtorName: string;
     hnOrRef: string;
-    amount: number;
+    openingBalance?: number;
+    amount: number; // Monthly new receivable
     paidAmount: number;
     dueDate: string;
     note: string;
     receiptNumber: string;
     paymentMethod: string;
   }[],
-  user: UserProfile
+  user: UserProfile,
+  options?: {
+    sourceAttachment?: {
+      fileName: string;
+      fileType: string;
+      fileSize: number;
+      dataUrl: string;
+      docType?: string;
+    } | null;
+    replaceMonth?: {
+      targetMonth: string;
+      existingDebtors: DebtorRecord[];
+      existingPayments: PaymentRecord[];
+    } | null;
+  }
 ): Promise<{
   createdCount: number;
   paymentCount: number;
+  attachedCount: number;
+  deletedCount: number;
   touchedCodes: string[];
   createdDebtors: DebtorRecord[];
   createdPayments: PaymentRecord[];
 }> {
   const canRecordPay =
     user.role === 'admin' || user.role === 'finance' || user.role === 'insurance_head';
+  const canReplace = user.role === 'admin' || user.role === 'insurance_head';
+
+  let deletedCount = 0;
+  if (options?.replaceMonth && canReplace) {
+    const { targetMonth, existingDebtors, existingPayments } = options.replaceMonth;
+    const toDeleteDebtors = existingDebtors.filter((d) => d.fiscalMonth === targetMonth);
+    const deleteDebtorIds = new Set(toDeleteDebtors.map((d) => d.id));
+    const toDeletePayments = existingPayments.filter(
+      (p) => p.fiscalMonth === targetMonth || deleteDebtorIds.has(p.debtorId)
+    );
+
+    const DEL_CHUNK = 20;
+    for (let i = 0; i < toDeletePayments.length; i += DEL_CHUNK) {
+      const batch = writeBatch(db);
+      toDeletePayments.slice(i, i + DEL_CHUNK).forEach((p) => {
+        batch.delete(doc(db, 'payments', p.id));
+      });
+      await batch.commit().catch((error) => {
+        handleFirestoreError(error, OperationType.DELETE, 'payments/replace_month');
+      });
+    }
+    for (let i = 0; i < toDeleteDebtors.length; i += DEL_CHUNK) {
+      const chunk = toDeleteDebtors.slice(i, i + DEL_CHUNK);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => {
+        batch.delete(doc(db, 'debtors', d.id));
+      });
+      await batch.commit().catch((error) => {
+        handleFirestoreError(error, OperationType.DELETE, 'debtors/replace_month');
+      });
+      deletedCount += chunk.length;
+    }
+  }
 
   const prepared: {
     debtorId: string;
@@ -955,16 +1005,19 @@ export async function importDebtorsFromRows(
     accountCode: string;
   }[] = [];
 
+  const batchStamp = Date.now();
   for (let idx = 0; idx < rows.length; idx += 1) {
     const row = rows[idx];
     const account = OFFICIAL_ACCOUNTS.find((a) => a.code === row.accountCode);
     if (!account) continue;
 
-    const debtorId = `deb_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
+    const debtorId = `deb_imp_${batchStamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
       /[^a-zA-Z0-9_-]/g,
       '_'
     );
-    const amount = Math.max(0, Number(row.amount) || 0);
+    const opening = Math.max(0, Number(row.openingBalance) || 0);
+    const monthlyNew = Math.max(0, Number(row.amount) || 0);
+    const amount = Number((opening + monthlyNew).toFixed(2));
     const effectivePaid = canRecordPay
       ? Math.max(0, Math.min(amount, Number(row.paidAmount) || 0))
       : 0;
@@ -976,7 +1029,14 @@ export async function importDebtorsFromRows(
     const docNumber = clampStr(row.docNumber || `AR-${idx + 1}`, 60);
     const accountName = clampStr(account.name, 200);
     const debtorName = clampStr(row.debtorName || account.name, 200);
-    const hnOrRef = clampStr(row.hnOrRef, 100);
+    const hnOrRef = clampStr(
+      opening > 0
+        ? `ยกมา ${opening.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })} | เดือน ${monthlyNew.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+        : row.hnOrRef,
+      100
+    );
     const note = clampStr(row.note, 300);
 
     const debtorData: Record<string, unknown> = {
@@ -1018,15 +1078,17 @@ export async function importDebtorsFromRows(
       status,
       dueDate: row.dueDate || '',
       note,
-      attachmentCount: 0,
+      attachmentCount: options?.sourceAttachment ? 1 : 0,
       createdBy: user.uid,
       createdByName: clampStr(user.displayName, 120),
       updatedBy: user.uid,
     };
 
-    let paymentData: { id: string; data: Record<string, unknown>; preview: PaymentRecord } | undefined;
+    let paymentData:
+      | { id: string; data: Record<string, unknown>; preview: PaymentRecord }
+      | undefined;
     if (effectivePaid > 0) {
-      const payId = `pay_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
+      const payId = `pay_imp_${batchStamp}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
         /[^a-zA-Z0-9_-]/g,
         '_'
       );
@@ -1081,6 +1143,7 @@ export async function importDebtorsFromRows(
 
   let createdCount = 0;
   let paymentCount = 0;
+  let attachedCount = 0;
   const touchedCodes = Array.from(new Set(prepared.map((p) => p.accountCode)));
 
   // Step 1: Create debtor documents in safe chunks
@@ -1099,7 +1162,47 @@ export async function importDebtorsFromRows(
     }
   }
 
-  // Step 2: Create linked payment receipts in chunks of 6 (stays within Firestore 20 cross-doc rule lookup limit)
+  // Step 2: Optional source file auto-attachment (chunks of 8 to respect Firestore rule lookup limits)
+  if (
+    options?.sourceAttachment &&
+    options.sourceAttachment.fileSize <= 450000 &&
+    options.sourceAttachment.dataUrl.length <= 600000
+  ) {
+    const src = options.sourceAttachment;
+    const ATT_CHUNK = 8;
+    for (let i = 0; i < prepared.length; i += ATT_CHUNK) {
+      const chunk = prepared.slice(i, i + ATT_CHUNK);
+      const batch = writeBatch(db);
+      chunk.forEach((item) => {
+        const attId = `att_src_${item.debtorId}`.slice(0, 120);
+        batch.set(doc(db, 'debtors', item.debtorId, 'attachments', attId), {
+          debtorId: item.debtorId,
+          fileName: clampStr(src.fileName, 200),
+          fileType: clampStr(src.fileType || 'application/octet-stream', 100),
+          fileSize: Math.max(0, Math.min(500000, Math.round(src.fileSize))),
+          dataUrl: src.dataUrl.slice(0, 600000),
+          docType: clampStr(src.docType || 'หนังสือส่งเบิก / ใบแจ้งหนี้', 80),
+          note: clampStr(`ไฟล์ต้นฉบับนำเข้าทะเบียนคุมลูกหนี้ (${item.debtorPreview.fiscalMonth})`, 300),
+          uploadedBy: user.uid,
+          uploadedByName: clampStr(user.displayName, 120),
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'debtors', item.debtorId), {
+          attachmentCount: increment(1),
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+      });
+      try {
+        await batch.commit();
+        attachedCount += chunk.length;
+      } catch (error) {
+        console.warn('Source file auto-attach skipped:', error);
+      }
+    }
+  }
+
+  // Step 3: Create linked payment receipts in chunks of 6
   const pendingPayments = prepared.filter((p) => p.paymentData);
   const PAY_CHUNK = 6;
   for (let i = 0; i < pendingPayments.length; i += PAY_CHUNK) {
@@ -1124,6 +1227,8 @@ export async function importDebtorsFromRows(
   return {
     createdCount,
     paymentCount,
+    attachedCount,
+    deletedCount,
     touchedCodes,
     createdDebtors: prepared.map((p) => p.debtorPreview),
     createdPayments: pendingPayments.map((p) => p.paymentData!.preview),

@@ -1,7 +1,14 @@
 import * as XLSX from 'xlsx';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { OFFICIAL_ACCOUNTS } from '../data/officialAccounts';
 import { OfficialAccountDefinition } from '../types';
 import { formatThaiMonth } from './formatters';
+
+// Configure Vite-bundled PDF.js worker (works on both AI Studio preview and GitHub Pages)
+if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+}
 
 export interface ParsedLedgerRow {
   rowIndex: number;
@@ -13,8 +20,10 @@ export interface ParsedLedgerRow {
   groupCode: '1102050101' | '1102050102' | '';
   debtorName: string;
   hnOrRef: string;
-  amount: number;
-  paidAmount: number;
+  openingBalance: number;
+  amount: number; // Monthly new receivable (ยอดลูกหนี้ของเดือน)
+  paidAmount: number; // Monthly payment received (ยอดรับชำระระหว่างเดือน)
+  closingBalance: number; // Closing balance (ยอดลูกหนี้ยกไป)
   dueDate: string;
   note: string;
   receiptNumber: string;
@@ -25,13 +34,44 @@ export interface ParsedLedgerRow {
 
 export interface ParseLedgerResult {
   fileName: string;
+  fileKind: 'pdf' | 'spreadsheet';
+  detectedMonth: string | null;
   rows: ParsedLedgerRow[];
   totalRows: number;
   validCount: number;
   invalidCount: number;
+  totalOpening: number;
   totalAmount: number;
   totalPaid: number;
+  totalClosing: number;
 }
+
+const THAI_MONTH_MAP: Record<string, string> = {
+  มกราคม: '01',
+  กุมภาพันธ์: '02',
+  มีนาคม: '03',
+  เมษายน: '04',
+  พฤษภาคม: '05',
+  มิถุนายน: '06',
+  กรกฎาคม: '07',
+  สิงหาคม: '08',
+  กันยายน: '09',
+  ตุลาคม: '10',
+  พฤศจิกายน: '11',
+  ธันวาคม: '12',
+  'ม.ค.': '01',
+  'ก.พ.': '02',
+  'มี.ค.': '03',
+  'เม.ย.': '04',
+  'พ.ค.': '05',
+  'มิ.ย.': '06',
+  'ก.ค.': '07',
+  'ส.ค.': '08',
+  'ก.ย.': '09',
+  'ต.ค.': '10',
+  'พ.ย.': '11',
+  'ธ.ค.': '12',
+};
 
 function normalizeText(value: unknown): string {
   return String(value ?? '')
@@ -46,22 +86,41 @@ function normalizeKey(header: string): string {
     .trim();
 }
 
-function parseNumber(value: unknown): number {
+function parseNumberWithSign(value: unknown): { value: number; wasParenthesized: boolean } {
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? Number(value.toFixed(2)) : 0;
+    return {
+      value: Number.isFinite(value) ? Number(value.toFixed(2)) : 0,
+      wasParenthesized: false,
+    };
   }
-  const cleaned = String(value ?? '')
+  const raw = String(value ?? '')
     .replace(/[฿,\s]/g, '')
     .replace(/บาท/g, '')
     .trim();
-  if (!cleaned || cleaned === '-') return 0;
-  const num = Number(cleaned);
-  return Number.isFinite(num) ? Number(num.toFixed(2)) : 0;
+  if (!raw || raw === '-' || raw === '–') {
+    return { value: 0, wasParenthesized: false };
+  }
+  const parenMatch = raw.match(/^\(([0-9]+(?:\.[0-9]+)?)\)$/);
+  if (parenMatch) {
+    return {
+      value: -Number(Number(parenMatch[1]).toFixed(2)),
+      wasParenthesized: true,
+    };
+  }
+  const num = Number(raw);
+  return {
+    value: Number.isFinite(num) ? Number(num.toFixed(2)) : 0,
+    wasParenthesized: false,
+  };
+}
+
+function parseNumber(value: unknown): number {
+  return parseNumberWithSign(value).value;
 }
 
 function toCeYear(year: number): number {
   if (year >= 2400) return year - 543;
-  if (year >= 40 && year <= 99) return 1957 + year; // e.g., 69 -> 2026
+  if (year >= 40 && year <= 99) return 1957 + year; // e.g. 69 -> 2026
   if (year >= 0 && year < 40) return 2000 + year;
   return year;
 }
@@ -71,6 +130,29 @@ function isValidIsoDate(d: string): boolean {
   const [y, m, day] = d.split('-').map(Number);
   if (y < 2000 || y > 2100 || m < 1 || m > 12 || day < 1 || day > 31) return false;
   return true;
+}
+
+function clampDateToMonth(month: string, dayNum: number): string {
+  const [ty, tm] = month.split('-').map(Number);
+  const maxDay = new Date(ty, tm, 0).getDate();
+  const clampedDay = String(Math.max(1, Math.min(dayNum || 1, maxDay))).padStart(2, '0');
+  return `${month}-${clampedDay}`;
+}
+
+export function detectThaiMonthFromText(text: string): string | null {
+  const compact = text.replace(/[.]+/g, ' ').replace(/\s+/g, ' ');
+  for (const [label, mm] of Object.entries(THAI_MONTH_MAP)) {
+    const escaped = label.replace(/\./g, '\\.');
+    const regex = new RegExp(`${escaped}\\s*(25\\d{2}|20\\d{2}|\\d{2})\\b`);
+    const match = compact.match(regex);
+    if (match && match[1]) {
+      const year = toCeYear(Number(match[1]));
+      if (year >= 2000 && year <= 2100) {
+        return `${year}-${mm}`;
+      }
+    }
+  }
+  return null;
 }
 
 export function parseSpreadsheetDate(value: unknown, fallbackMonth: string): string {
@@ -96,23 +178,15 @@ export function parseSpreadsheetDate(value: unknown, fallbackMonth: string): str
   const raw = normalizeText(value);
   if (!raw) return `${fallbackMonth}-01`;
 
-  // YYYY-MM-DD or YYYY/MM/DD (also handles Buddhist year 2569-11-05)
   const isoMatch = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
   if (isoMatch) {
-    const y = toCeYear(Number(isoMatch[1]));
-    const m = String(Number(isoMatch[2])).padStart(2, '0');
-    const d = String(Number(isoMatch[3])).padStart(2, '0');
-    const iso = `${y}-${m}-${d}`;
+    const iso = `${toCeYear(Number(isoMatch[1]))}-${String(Number(isoMatch[2])).padStart(2, '0')}-${String(Number(isoMatch[3])).padStart(2, '0')}`;
     if (isValidIsoDate(iso)) return iso;
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY (common Thai format)
   const dmyMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
   if (dmyMatch) {
-    const d = String(Number(dmyMatch[1])).padStart(2, '0');
-    const m = String(Number(dmyMatch[2])).padStart(2, '0');
-    const y = toCeYear(Number(dmyMatch[3]));
-    const iso = `${y}-${m}-${d}`;
+    const iso = `${toCeYear(Number(dmyMatch[3]))}-${String(Number(dmyMatch[2])).padStart(2, '0')}-${String(Number(dmyMatch[1])).padStart(2, '0')}`;
     if (isValidIsoDate(iso)) return iso;
   }
 
@@ -197,8 +271,10 @@ type FieldKey =
   | 'accountName'
   | 'debtorName'
   | 'hnOrRef'
+  | 'openingBalance'
   | 'amount'
   | 'paidAmount'
+  | 'closingBalance'
   | 'dueDate'
   | 'note'
   | 'receiptNumber'
@@ -208,27 +284,38 @@ const HEADER_ALIASES: Record<FieldKey, string[]> = {
   docNumber: ['เลขที่เอกสาร', 'เลขที่', 'docnumber', 'docno', 'documentno', 'invno', 'invoiceno'],
   recordDate: ['วันที่บันทึก', 'วันที่', 'วันที่ตั้งหนี้', 'recorddate', 'date', 'postingdate'],
   accountCode: ['รหัสบัญชี', 'รหัสสิทธิ', 'รหัสลูกหนี้', 'accountcode', 'code', 'acccode'],
-  accountName: ['ชื่อสิทธิ', 'ประเภทสิทธิ', 'ชื่อบัญชี', 'รายการ', 'accountname'],
+  accountName: ['ชื่อสิทธิ', 'ประเภทสิทธิ', 'ชื่อบัญชี', 'รายการสิทธิลูกหนี้', 'รายการ', 'accountname'],
   debtorName: ['ชื่อลูกหนี้', 'ชื่อรายการ', 'รายละเอียด', 'ลูกหนี้', 'debtorname', 'name', 'description'],
   hnOrRef: ['hnstatement', 'hnref', 'hn', 'ref', 'statement', 'เลขที่อ้างอิง', 'อ้างอิง', 'hnorref'],
+  openingBalance: ['ยอดลูกหนี้ยกมา', 'ยอดยกมา', 'ลูกหนี้ยกมา', 'ยกมา', 'openingbalance', 'opening'],
   amount: [
-    'ยอดตั้งหนี้',
-    'จำนวนเงิน',
     'ยอดลูกหนี้ของเดือน',
     'ลูกหนี้เดือนนี้',
+    'รายได้ตั้งหนี้ในเดือน',
+    'ยอดตั้งหนี้',
+    'จำนวนเงิน',
     'ยอดเงิน',
     'รายได้เดือน',
     'amount',
-    'total',
+    'monthlynew',
   ],
   paidAmount: [
+    'ยอดรับชำระระหว่างเดือน',
+    'รับชำระระหว่างเดือน',
     'รับชำระแล้ว',
     'ยอดรับชำระ',
-    'ยอดรับชำระระหว่างเดือน',
     'รับชำระ',
     'ชำระแล้ว',
     'paidamount',
     'paid',
+  ],
+  closingBalance: [
+    'ยอดลูกหนี้ยกไป',
+    'คงเหลือยกไป',
+    'ยอดยกไป',
+    'ยกไป',
+    'closingbalance',
+    'closing',
   ],
   dueDate: ['วันครบกำหนด', 'ครบกำหนด', 'duedate', 'due'],
   note: ['หมายเหตุ', 'note', 'remark', 'remarks'],
@@ -242,7 +329,6 @@ function detectColumnMap(headers: string[]): Partial<Record<FieldKey, number>> {
 
   (Object.keys(HEADER_ALIASES) as FieldKey[]).forEach((field) => {
     const aliases = HEADER_ALIASES[field];
-    // Exact alias match first
     const exactIdx = normalizedHeaders.findIndex((h) =>
       aliases.some((alias) => h === alias)
     );
@@ -250,7 +336,6 @@ function detectColumnMap(headers: string[]): Partial<Record<FieldKey, number>> {
       map[field] = exactIdx;
       return;
     }
-    // Partial alias match
     const partialIdx = normalizedHeaders.findIndex(
       (h) => h.length > 0 && aliases.some((alias) => h.includes(alias))
     );
@@ -262,12 +347,254 @@ function detectColumnMap(headers: string[]): Partial<Record<FieldKey, number>> {
   return map;
 }
 
+function buildSummaryResult(
+  fileName: string,
+  fileKind: 'pdf' | 'spreadsheet',
+  detectedMonth: string | null,
+  rows: ParsedLedgerRow[]
+): ParseLedgerResult {
+  const validRows = rows.filter((r) => r.valid);
+  return {
+    fileName,
+    fileKind,
+    detectedMonth,
+    rows,
+    totalRows: rows.length,
+    validCount: validRows.length,
+    invalidCount: rows.length - validRows.length,
+    totalOpening: Number(validRows.reduce((s, r) => s + r.openingBalance, 0).toFixed(2)),
+    totalAmount: Number(validRows.reduce((s, r) => s + r.amount, 0).toFixed(2)),
+    totalPaid: Number(validRows.reduce((s, r) => s + r.paidAmount, 0).toFixed(2)),
+    totalClosing: Number(validRows.reduce((s, r) => s + r.closingBalance, 0).toFixed(2)),
+  };
+}
+
+function normalizeParenthesizedNewAmount(
+  opening: number,
+  monthlyNewObj: { value: number; wasParenthesized: boolean },
+  paid: number,
+  closing: number | null
+): number {
+  let monthlyNew = monthlyNewObj.value;
+  // Hospital Excel sheets sometimes format a positive debit as "(26,359.00)" while closing is +26,359.00
+  if (
+    monthlyNewObj.wasParenthesized &&
+    monthlyNew < 0 &&
+    closing !== null &&
+    closing >= 0 &&
+    Math.abs(opening + Math.abs(monthlyNew) - paid - closing) < 0.05
+  ) {
+    monthlyNew = Math.abs(monthlyNew);
+  }
+  return Math.max(0, Number(monthlyNew.toFixed(2)));
+}
+
+const MONEY_TOKEN_REGEX = /^\(?-?\d{1,3}(?:,\d{3})*(?:\.\d{2})\)?$|^\(?-?\d+\.\d{2}\)?$/;
+const ACCOUNT_CODE_REGEX = /\b(110205010[12]\.\d{3})\b/;
+
+async function parseHospitalPdfBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  targetMonth: string,
+  forceTargetMonth: boolean
+): Promise<ParseLedgerResult> {
+  const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+
+  let detectedMonth: string | null = null;
+  const allItems: { p: number; x: number; endX: number; y: number; str: string }[] = [];
+  const allCodeRows: { p: number; y: number; code: string }[] = [];
+  const seenCodeRow = new Set<string>();
+
+  for (let p = 1; p <= doc.numPages; p += 1) {
+    const page = await doc.getPage(p);
+    const content = await page.getTextContent();
+    const pageItems: { p: number; x: number; endX: number; y: number; str: string }[] = [];
+
+    for (const rawItem of content.items) {
+      if (!('str' in rawItem)) continue;
+      const str = rawItem.str.trim();
+      if (!str) continue;
+      const x = rawItem.transform[4];
+      const width = (rawItem as { width?: number }).width || 0;
+      const y = rawItem.transform[5];
+      const entry = { p, x, endX: x + width, y, str };
+      pageItems.push(entry);
+      allItems.push(entry);
+
+      const codeMatch = str.match(ACCOUNT_CODE_REGEX);
+      if (codeMatch && !seenCodeRow.has(codeMatch[1])) {
+        seenCodeRow.add(codeMatch[1]);
+        allCodeRows.push({ p, y, code: codeMatch[1] });
+      }
+    }
+
+    if (p === 1) {
+      const topText = pageItems
+        .sort((a, b) => b.y - a.y || a.x - b.x)
+        .slice(0, 40)
+        .map((i) => i.str)
+        .join(' ');
+      detectedMonth = detectThaiMonthFromText(topText);
+    }
+  }
+
+  // Fallback month detection from filename (e.g., "สรุปทะเบียนคุมลูกหนี้ พ.ย.69.pdf")
+  if (!detectedMonth) {
+    detectedMonth = detectThaiMonthFromText(fileName);
+  }
+
+  const effectiveMonth = forceTargetMonth
+    ? targetMonth
+    : detectedMonth || targetMonth;
+  const ymShort = effectiveMonth.slice(2, 4) + effectiveMonth.slice(5, 7);
+
+  // Calibrate the 4 right-aligned numeric column anchors directly from rows containing all 4 numbers
+  const sampleCenters = [451, 538, 625, 713];
+  const colEndSamples: [number[], number[], number[], number[]] = [[], [], [], []];
+
+  const rowItemsList = allCodeRows.map((row) => {
+    const items = allItems.filter((it) => {
+      if (it.p !== row.p || Math.abs(it.y - row.y) > 8) return false;
+      // Assign each item strictly to its vertically nearest code row so adjacent rows never bleed
+      let bestDy = Math.abs(it.y - row.y);
+      for (const other of allCodeRows) {
+        if (other.p !== it.p) continue;
+        const dy = Math.abs(it.y - other.y);
+        if (dy < bestDy) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const nums = items
+      .filter((i) => MONEY_TOKEN_REGEX.test(i.str.replace(/\s+/g, '')))
+      .sort((a, b) => a.endX - b.endX);
+    if (nums.length === 4) {
+      nums.forEach((n, idx) => colEndSamples[idx].push(n.endX));
+    }
+    return { row, items };
+  });
+
+  const avg = (arr: number[], fallback: number) =>
+    arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : fallback;
+
+  const colAnchors = [
+    avg(colEndSamples[0], sampleCenters[0]),
+    avg(colEndSamples[1], sampleCenters[1]),
+    avg(colEndSamples[2], sampleCenters[2]),
+    avg(colEndSamples[3], sampleCenters[3]),
+  ];
+
+  const nearestColumn = (pos: number): number => {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < colAnchors.length; i += 1) {
+      const d = Math.abs(pos - colAnchors[i]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  const rows: ParsedLedgerRow[] = [];
+
+  for (const { row, items } of rowItemsList) {
+    const matched = matchOfficialAccount(row.code, row.code);
+    if (!matched) continue;
+
+    const values: ({ value: number; wasParenthesized: boolean } | null)[] = [
+      null,
+      null,
+      null,
+      null,
+    ];
+    let noteText = '';
+
+    for (const item of items) {
+      const compact = item.str.replace(/\s+/g, '');
+      if (MONEY_TOKEN_REGEX.test(compact)) {
+        const colIdx = nearestColumn(item.endX);
+        values[colIdx] = parseNumberWithSign(compact);
+      } else if (item.x > colAnchors[3] + 8) {
+        noteText = `${noteText} ${item.str}`.trim();
+      }
+    }
+
+    const opening = Math.max(0, values[0]?.value ?? 0);
+    const paid = Math.max(0, values[2]?.value ?? 0);
+    const closingRaw = values[3]?.value ?? null;
+    const rawNewObj = values[1] ?? { value: 0, wasParenthesized: false };
+    const monthlyNew = normalizeParenthesizedNewAmount(opening, rawNewObj, paid, closingRaw);
+    const closing = Number((opening + monthlyNew - paid).toFixed(2));
+
+    // Skip all-zero accounts (same behavior as official October 2569 import!)
+    if (opening === 0 && monthlyNew === 0 && paid === 0 && (closingRaw ?? 0) === 0) {
+      continue;
+    }
+
+    const day = Math.min(28, 2 + ((matched.seq * 3) % 26));
+    const recordDate = clampDateToMonth(effectiveMonth, day);
+    const thaiMonthLabel = formatThaiMonth(effectiveMonth);
+    const note = (noteText || matched.defaultNote || `นำเข้าจากไฟล์ PDF ${thaiMonthLabel}`).slice(
+      0,
+      300
+    );
+
+    const hnOrRef = `ยกมา ${opening.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+    })} | เดือน ${monthlyNew.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+    })}`.slice(0, 100);
+
+    rows.push({
+      rowIndex: matched.seq,
+      docNumber: `AR-${ymShort}-${String(matched.seq).padStart(3, '0')}`,
+      recordDate,
+      fiscalMonth: effectiveMonth,
+      accountCode: matched.code,
+      accountName: matched.name,
+      groupCode: matched.groupCode,
+      debtorName: `${matched.name} (${thaiMonthLabel})`.slice(0, 200),
+      hnOrRef,
+      openingBalance: opening,
+      amount: monthlyNew,
+      paidAmount: paid,
+      closingBalance: closing,
+      dueDate: '',
+      note,
+      receiptNumber: `RC-${ymShort}-${String(matched.seq).padStart(3, '0')}`,
+      paymentMethod:
+        note.includes('ภายในกรมเดียวกัน')
+          ? 'หักกลบลบหนี้ / E-Claim'
+          : 'โอนผ่านธนาคาร (KTB)',
+      valid: true,
+    });
+  }
+
+  if (rows.length === 0) {
+    throw new Error(
+      'ไม่พบรหัสบัญชีลูกหนี้ 52 รหัสในไฟล์ PDF นี้ (หากเป็นไฟล์สแกนรูปภาพ กรุณานำเข้าเป็นไฟล์ Excel หรือ CSV แทน)'
+    );
+  }
+
+  rows.sort((a, b) => a.rowIndex - b.rowIndex);
+  return buildSummaryResult(fileName, 'pdf', detectedMonth, rows);
+}
+
 export async function parseLedgerImportFile(
   file: File,
   targetMonth: string,
   forceTargetMonth: boolean
 ): Promise<ParseLedgerResult> {
+  const lowerName = file.name.toLowerCase();
   const buffer = await file.arrayBuffer();
+
+  if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
+    return parseHospitalPdfBuffer(buffer, file.name, targetMonth, forceTargetMonth);
+  }
+
   const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) {
@@ -285,12 +612,20 @@ export async function parseLedgerImportFile(
     throw new Error('ไฟล์ไม่มีข้อมูลเพียงพอ (ต้องมีแถวหัวตารางและอย่างน้อย 1 รายการ)');
   }
 
-  // Locate header row within first 8 rows (in case hospital Excel sheets have title rows above)
+  // Try detecting Thai month from top title rows or file name
+  const topTitleText = matrix
+    .slice(0, 6)
+    .map((r) => (r || []).map((c) => normalizeText(c)).join(' '))
+    .join(' ');
+  const detectedMonth =
+    detectThaiMonthFromText(topTitleText) || detectThaiMonthFromText(file.name);
+
+  // Locate header row within first 10 rows
   let headerRowIdx = 0;
   let bestScore = -1;
   let bestMap: Partial<Record<FieldKey, number>> = {};
 
-  for (let i = 0; i < Math.min(8, matrix.length); i += 1) {
+  for (let i = 0; i < Math.min(10, matrix.length); i += 1) {
     const candidateHeaders = (matrix[i] || []).map((cell) => normalizeText(cell));
     const map = detectColumnMap(candidateHeaders);
     const score = Object.keys(map).length;
@@ -306,13 +641,19 @@ export async function parseLedgerImportFile(
       'ไม่พบคอลัมน์ "รหัสบัญชี" หรือ "ชื่อสิทธิ" ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบเพื่อดูรูปแบบที่รองรับ'
     );
   }
-  if (bestMap.amount === undefined) {
+  if (
+    bestMap.amount === undefined &&
+    bestMap.openingBalance === undefined &&
+    bestMap.closingBalance === undefined
+  ) {
     throw new Error(
-      'ไม่พบคอลัมน์ "ยอดตั้งหนี้" หรือ "จำนวนเงิน" ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบเพื่อดูรูปแบบที่รองรับ'
+      'ไม่พบคอลัมน์ยอดเงิน ("ยอดลูกหนี้ของเดือน" / "ยอดตั้งหนี้" / "ยอดยกมา") ในไฟล์ กรุณาดาวน์โหลดไฟล์แม่แบบ'
     );
   }
 
-  const ymShort = targetMonth.slice(2, 4) + targetMonth.slice(5, 7);
+  const effectiveFallbackMonth = forceTargetMonth
+    ? targetMonth
+    : detectedMonth || targetMonth;
   const rows: ParsedLedgerRow[] = [];
 
   for (let r = headerRowIdx + 1; r < matrix.length; r += 1) {
@@ -325,43 +666,78 @@ export async function parseLedgerImportFile(
     const codeRaw = normalizeText(getCell('accountCode'));
     const accNameRaw = normalizeText(getCell('accountName'));
     const debtorNameRaw = normalizeText(getCell('debtorName'));
-    const amountRaw = parseNumber(getCell('amount'));
+    const openingRaw = Math.max(0, parseNumber(getCell('openingBalance')));
+    const newObj = parseNumberWithSign(getCell('amount'));
     const paidRaw = Math.max(0, parseNumber(getCell('paidAmount')));
+    const closingColVal =
+      bestMap.closingBalance !== undefined ? parseNumber(getCell('closingBalance')) : null;
+    const monthlyNewRaw = normalizeParenthesizedNewAmount(
+      openingRaw,
+      newObj,
+      paidRaw,
+      closingColVal
+    );
 
-    // Skip empty / summary / header-repeat rows gracefully
-    if (!codeRaw && !debtorNameRaw && amountRaw === 0) continue;
+    // Skip empty / group header / subtotal rows
+    if (!codeRaw && !debtorNameRaw && openingRaw === 0 && monthlyNewRaw === 0 && paidRaw === 0) {
+      continue;
+    }
     if (
       debtorNameRaw.startsWith('รวม') ||
       accNameRaw.startsWith('รวม') ||
       codeRaw.startsWith('รวม') ||
-      accNameRaw.includes('รหัส 110205010')
+      accNameRaw.includes('รหัส 110205010') ||
+      codeRaw.includes('รหัส 110205010')
+    ) {
+      continue;
+    }
+    // Skip pure zero summary rows
+    if (
+      bestMap.openingBalance !== undefined &&
+      openingRaw === 0 &&
+      monthlyNewRaw === 0 &&
+      paidRaw === 0
     ) {
       continue;
     }
 
     const matched = matchOfficialAccount(codeRaw, accNameRaw || debtorNameRaw);
-    const rawDate = parseSpreadsheetDate(getCell('recordDate'), targetMonth);
-    const [ty, tm] = targetMonth.split('-').map(Number);
-    const maxDay = new Date(ty, tm, 0).getDate();
-    const clampedDay = String(Math.min(Number(rawDate.slice(8, 10)) || 1, maxDay)).padStart(2, '0');
+    const rawDate = parseSpreadsheetDate(getCell('recordDate'), effectiveFallbackMonth);
     const finalDate = forceTargetMonth
-      ? `${targetMonth}-${clampedDay}`
+      ? clampDateToMonth(targetMonth, Number(rawDate.slice(8, 10)) || 1)
       : rawDate;
     const finalMonth = forceTargetMonth ? targetMonth : finalDate.slice(0, 7);
+    const ymShort = finalMonth.slice(2, 4) + finalMonth.slice(5, 7);
     const finalDue = findOptionalDate(getCell('dueDate'));
 
     const docNumber =
       normalizeText(getCell('docNumber')) ||
-      `AR-${finalMonth.slice(2, 4)}${finalMonth.slice(5, 7)}-${String(rows.length + 1).padStart(3, '0')}`;
+      `AR-${ymShort}-${String(matched?.seq || rows.length + 1).padStart(3, '0')}`;
     const debtorName =
       debtorNameRaw ||
       (matched ? `${matched.name} (${formatThaiMonth(finalMonth)})` : accNameRaw || '-');
-    const hnOrRef = normalizeText(getCell('hnOrRef'));
-    const note = normalizeText(getCell('note'));
+    const hnOrRefInput = normalizeText(getCell('hnOrRef'));
+    const hnOrRef =
+      openingRaw > 0
+        ? `ยกมา ${openingRaw.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })} | เดือน ${monthlyNewRaw.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+          })}`
+        : hnOrRefInput;
+
+    const note = normalizeText(getCell('note')) || matched?.defaultNote || '';
     const receiptNumber =
-      normalizeText(getCell('receiptNumber')) || `RC-${ymShort}-${String(rows.length + 1).padStart(3, '0')}`;
+      normalizeText(getCell('receiptNumber')) ||
+      `RC-${ymShort}-${String(matched?.seq || rows.length + 1).padStart(3, '0')}`;
     const paymentMethod =
-      normalizeText(getCell('paymentMethod')) || 'โอนผ่านธนาคาร (KTB)';
+      normalizeText(getCell('paymentMethod')) ||
+      (note.includes('ภายในกรมเดียวกัน')
+        ? 'หักกลบลบหนี้ / E-Claim'
+        : 'โอนผ่านธนาคาร (KTB)');
+
+    const totalReceivable = Number((openingRaw + monthlyNewRaw).toFixed(2));
+    const computedClosing = Number((totalReceivable - paidRaw).toFixed(2));
 
     let valid = true;
     let error: string | undefined;
@@ -371,15 +747,15 @@ export async function parseLedgerImportFile(
       error = codeRaw
         ? `ไม่พบรหัสบัญชี "${codeRaw}" ในผังบัญชี 52 รหัส`
         : 'ไม่สามารถจับคู่รหัสบัญชี 52 รหัสได้';
-    } else if (amountRaw <= 0 && paidRaw <= 0) {
+    } else if (totalReceivable <= 0 && paidRaw <= 0) {
       valid = false;
-      error = 'ยอดตั้งหนี้ต้องมากกว่า 0';
+      error = 'ยอดยกมา/ยอดเดือนนี้ต้องมากกว่า 0';
     } else if (!isValidIsoDate(finalDate)) {
       valid = false;
       error = 'รูปแบบวันที่ไม่ถูกต้อง';
-    } else if (paidRaw > amountRaw) {
+    } else if (paidRaw > totalReceivable + 0.01) {
       valid = false;
-      error = 'ยอดรับชำระมากกว่ายอดตั้งหนี้';
+      error = 'ยอดรับชำระมากกว่ายอดรวม (ยกมา + ของเดือน)';
     }
 
     rows.push({
@@ -392,8 +768,10 @@ export async function parseLedgerImportFile(
       groupCode: matched?.groupCode || '',
       debtorName: debtorName.slice(0, 200),
       hnOrRef: hnOrRef.slice(0, 100),
-      amount: Math.max(0, amountRaw),
-      paidAmount: Math.max(0, paidRaw),
+      openingBalance: openingRaw,
+      amount: monthlyNewRaw,
+      paidAmount: paidRaw,
+      closingBalance: computedClosing,
       dueDate: finalDue,
       note: note.slice(0, 300),
       receiptNumber: receiptNumber.slice(0, 80),
@@ -403,17 +781,7 @@ export async function parseLedgerImportFile(
     });
   }
 
-  const validRows = rows.filter((r) => r.valid);
-
-  return {
-    fileName: file.name,
-    rows,
-    totalRows: rows.length,
-    validCount: validRows.length,
-    invalidCount: rows.length - validRows.length,
-    totalAmount: Number(validRows.reduce((sum, r) => sum + r.amount, 0).toFixed(2)),
-    totalPaid: Number(validRows.reduce((sum, r) => sum + r.paidAmount, 0).toFixed(2)),
-  };
+  return buildSummaryResult(file.name, 'spreadsheet', detectedMonth, rows);
 }
 
 export function downloadDebtorImportTemplate(
@@ -426,66 +794,62 @@ export function downloadDebtorImportTemplate(
     'เลขที่เอกสาร',
     'วันที่บันทึก',
     'รหัสบัญชี',
-    'ชื่อลูกหนี้',
+    'ชื่อสิทธิ / ชื่อลูกหนี้',
     'HN/Statement',
-    'ยอดตั้งหนี้',
-    'รับชำระแล้ว',
-    'วันครบกำหนด',
-    'เลขที่ใบเสร็จ',
-    'ช่องทางชำระ',
+    'ยอดลูกหนี้ยกมา',
+    'ยอดลูกหนี้ของเดือน',
+    'ยอดรับชำระระหว่างเดือน',
+    'ยอดลูกหนี้ยกไป',
     'หมายเหตุ',
   ];
 
   const sample1 = OFFICIAL_ACCOUNTS[5]; // UC OP
-  const sample2 = OFFICIAL_ACCOUNTS[6]; // UC IP
+  const sample2 = OFFICIAL_ACCOUNTS[21]; // CGD OP
 
   const rows = [
     headers,
     [
-      `AR-${ym}-001`,
+      `AR-${ym}-006`,
       `${targetMonth}-05`,
       sample1.code,
       `${sample1.name} (${thaiMonth})`,
-      `STM-${ym}-001`,
+      `STM-${ym}-006`,
+      0.0,
       125000.0,
-      0,
-      `${targetMonth}-28`,
-      '',
-      '',
-      `นำเข้าทะเบียนคุมประจำเดือน ${thaiMonth}`,
+      125000.0,
+      0.0,
+      `รูปแบบเดียวกับรายงานสรุป 52 สิทธิ`,
     ],
     [
-      `AR-${ym}-002`,
+      `AR-${ym}-022`,
       `${targetMonth}-10`,
       sample2.code,
       `${sample2.name} (${thaiMonth})`,
-      `STM-${ym}-002`,
-      340500.5,
-      150000.0,
-      `${targetMonth}-28`,
-      `RC-${ym}-002`,
-      'หักกลบลบหนี้ / E-Claim',
-      `ตัวอย่างรายการที่มีการรับชำระบางส่วน`,
+      `STM-${ym}-022`,
+      1495492.25,
+      663169.35,
+      652339.85,
+      1506321.75,
+      `มียอดยกมา + ของเดือน - รับชำระ = ยกไป`,
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(rows);
   ws['!cols'] = [
     { wch: 15 },
-    { wch: 14 },
-    { wch: 24 },
-    { wch: 42 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 15 },
+    { wch: 13 },
     { wch: 22 },
-    { wch: 30 },
+    { wch: 42 },
+    { wch: 15 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 20 },
+    { wch: 16 },
+    { wch: 32 },
   ];
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'ทะเบียนคุมลูกหนี้');
+  XLSX.utils.book_append_sheet(wb, ws, 'สรุปทะเบียนคุมลูกหนี้');
 
   if (format === 'csv') {
     const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);

@@ -1970,38 +1970,59 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
         />
       )}
 
-      {/* Modal 6: Import Debtor Ledger Spreadsheet (Excel / CSV) */}
+      {/* Modal 6: Import Debtor Ledger File (PDF / Excel / CSV) */}
       {importModalMonth && (
         <ImportLedgerModal
           defaultMonth={importModalMonth}
           currentUser={currentUser}
-          existingMonths={[
-            ...debtors.map((d) => d.fiscalMonth),
-            ...payments.map((p) => p.fiscalMonth),
-          ]}
+          existingDebtors={debtors}
+          existingPayments={payments}
           onClose={() => setImportModalMonth(null)}
           onImported={async ({
             targetMonth,
+            replacedMonth,
             createdCount,
             paymentCount,
+            attachedCount,
+            deletedCount,
             touchedCodes,
             createdDebtors,
             createdPayments,
           }) => {
             setImportModalMonth(null);
             setMonthFilter(targetMonth);
+            setViewMode('chart');
             if (onSelectMonth) onSelectMonth(targetMonth);
             if (currentUser.role === 'admin' || currentUser.role === 'insurance_head') {
+              const baseDebtors = replacedMonth
+                ? debtors.filter((d) => d.fiscalMonth !== targetMonth)
+                : debtors;
+              const removedDebtorIds = replacedMonth
+                ? new Set(
+                    debtors
+                      .filter((d) => d.fiscalMonth === targetMonth)
+                      .map((d) => d.id)
+                  )
+                : new Set<string>();
+              const basePayments = replacedMonth
+                ? payments.filter(
+                    (p) => p.fiscalMonth !== targetMonth && !removedDebtorIds.has(p.debtorId)
+                  )
+                : payments;
               await syncAccountCodesToFirestore({
                 user: currentUser,
-                debtors: [...debtors, ...createdDebtors],
-                payments: [...payments, ...createdPayments],
+                debtors: [...baseDebtors, ...createdDebtors],
+                payments: [...basePayments, ...createdPayments],
                 accountCodes: touchedCodes,
               });
             }
+            const extras: string[] = [];
+            if (deletedCount > 0) extras.push(`แทนที่รายการเดิม ${deletedCount} รายการ`);
+            if (paymentCount > 0) extras.push(`รับชำระ ${paymentCount} รายการ`);
+            if (attachedCount > 0) extras.push(`แนบไฟล์ต้นฉบับ ${attachedCount} รายการ`);
             setFeedback({
               type: 'ok',
-              msg: `นำเข้าไฟล์ทะเบียนคุมลูกหนี้ประจำเดือน ${formatThaiMonth(targetMonth)} สำเร็จ (${createdCount} รายการ${paymentCount > 0 ? `, รับชำระ ${paymentCount} รายการ` : ''}) และปรับผังบัญชีอัตโนมัติแล้ว`,
+              msg: `นำเข้าไฟล์ประจำเดือน ${formatThaiMonth(targetMonth)} สำเร็จ (${createdCount} รายการ${extras.length > 0 ? ', ' + extras.join(', ') : ''}) และนำไปลงตารางผังบัญชี 52 รหัสเรียบร้อยแล้ว`,
             });
           }}
         />
