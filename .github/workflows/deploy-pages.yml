@@ -23,14 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Determine GitHub Pages base path
         id: base_path
@@ -46,7 +43,7 @@ jobs:
       - name: Build production bundle
         env:
           VITE_BASE_PATH: ${{ steps.base_path.outputs.base }}
-        run: npm run build
+        run: bun run build
 
       - name: Prepare SPA fallback and nojekyll
         run: |
