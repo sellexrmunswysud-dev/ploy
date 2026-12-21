@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Download, Pencil, Printer, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, Paperclip, Pencil, Printer, X } from 'lucide-react';
 import {
   DEFAULT_SIGNOFF_NAMES,
   GROUP_1_LABEL,
@@ -13,7 +13,7 @@ import {
   RolePermission,
   UserProfile,
 } from '../types';
-import { computeChartOfAccounts } from '../utils/chartOfAccounts';
+import { ChartCalculationMode, computeChartOfAccounts } from '../utils/chartOfAccounts';
 import {
   downloadCsv,
   formatCurrency,
@@ -45,9 +45,7 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
   permissions,
   onRefreshData,
 }) => {
-  const [dataSourceMode, setDataSourceMode] = useState<'official_plus_live' | 'live_only'>(
-    'official_plus_live'
-  );
+  const [dataSourceMode, setDataSourceMode] = useState<ChartCalculationMode>('live_only');
   const [showSignatoryModal, setShowSignatoryModal] = useState(false);
   const [savingSignoff, setSavingSignoff] = useState(false);
 
@@ -278,13 +276,11 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
 
           <select
             value={dataSourceMode}
-            onChange={(e) =>
-              setDataSourceMode(e.target.value as 'official_plus_live' | 'live_only')
-            }
+            onChange={(e) => setDataSourceMode(e.target.value as ChartCalculationMode)}
             className="px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 dark:focus:ring-emerald-500"
           >
-            <option value="official_plus_live">ฐานข้อมูลรายงาน ต.ค. 69 + บันทึกเพิ่มเติม</option>
-            <option value="live_only">คำนวณจากยอดบันทึกจริงในระบบเท่านั้น</option>
+            <option value="live_only">ฐานข้อมูลที่นำเข้าจริงในเดือนนี้เท่านั้น</option>
+            <option value="live_carry_forward">ฐานข้อมูลจริง + ยกยอดจากเดือนก่อนหน้า</option>
           </select>
 
           {(currentUser.role === 'admin' ||
@@ -321,6 +317,35 @@ export const MonthlyPdfReportView: React.FC<MonthlyPdfReportViewProps> = ({
             </>
           )}
         </div>
+      </div>
+
+      {/* Real Database & Attachment Verification Notice */}
+      <div
+        className={`no-print rounded-xl border px-4 py-3 text-xs sm:text-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+          reportData.grandTotal.monthRecordCount === 0
+            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+            : reportData.grandTotal.monthAttachmentCount === 0
+              ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+        }`}
+      >
+        <div className="flex items-start sm:items-center gap-2">
+          {reportData.grandTotal.monthRecordCount === 0 ? (
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+          ) : (
+            <Paperclip className="w-4 h-4 shrink-0 mt-0.5 sm:mt-0" />
+          )}
+          <span>
+            {reportData.grandTotal.monthRecordCount === 0
+              ? `ยังไม่มีข้อมูลนำเข้าและไฟล์แนบในฐานข้อมูลจริงสำหรับเดือน ${formatThaiMonth(selectedMonth)}${dataSourceMode === 'live_only' ? ' (แสดงยอด 0.00 ตามข้อมูลจริงเท่านั้น)' : ' (ยอดยกมาจากฐานข้อมูลจริงเดือนก่อนหน้า)'}`
+              : reportData.grandTotal.monthAttachmentCount === 0
+                ? `พบข้อมูลนำเข้าจริง ${reportData.grandTotal.monthRecordCount} รายการในเดือน ${formatThaiMonth(selectedMonth)} แต่ยังไม่มีไฟล์เอกสารแนบในเดือนนี้`
+                : `ดึงจากฐานข้อมูลจริงประจำเดือน ${formatThaiMonth(selectedMonth)}: ${reportData.grandTotal.monthRecordCount} รายการ · ไฟล์แนบ ${reportData.grandTotal.monthAttachmentCount} ไฟล์`}
+          </span>
+        </div>
+        <span className="text-[11px] font-mono-num opacity-80 shrink-0">
+          รายการจริง {reportData.grandTotal.monthRecordCount} · ไฟล์แนบ {reportData.grandTotal.monthAttachmentCount}
+        </span>
       </div>
 
       {/* Sign-off Workflow Status Bar */}

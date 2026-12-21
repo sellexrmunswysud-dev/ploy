@@ -126,7 +126,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       debtors,
       payments,
       selectedMonth,
-      mode: 'official_plus_live',
+      mode: 'live_only',
     });
 
     const openingBalance = chart.grandTotal.opening;

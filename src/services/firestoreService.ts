@@ -875,7 +875,7 @@ export async function syncAccountCodesToFirestore(params: {
     debtors,
     payments,
     selectedMonth: 'all',
-    mode: 'official_plus_live',
+    mode: 'live_only',
   });
 
   const codeFilter =
@@ -919,6 +919,215 @@ export async function syncAccountCodesToFirestore(params: {
   }
 
   return synced;
+}
+
+export async function importDebtorsFromRows(
+  rows: {
+    docNumber: string;
+    recordDate: string;
+    fiscalMonth: string;
+    accountCode: string;
+    debtorName: string;
+    hnOrRef: string;
+    amount: number;
+    paidAmount: number;
+    dueDate: string;
+    note: string;
+    receiptNumber: string;
+    paymentMethod: string;
+  }[],
+  user: UserProfile
+): Promise<{
+  createdCount: number;
+  paymentCount: number;
+  touchedCodes: string[];
+  createdDebtors: DebtorRecord[];
+  createdPayments: PaymentRecord[];
+}> {
+  const canRecordPay =
+    user.role === 'admin' || user.role === 'finance' || user.role === 'insurance_head';
+
+  const prepared: {
+    debtorId: string;
+    debtorData: Record<string, unknown>;
+    debtorPreview: DebtorRecord;
+    paymentData?: { id: string; data: Record<string, unknown>; preview: PaymentRecord };
+    accountCode: string;
+  }[] = [];
+
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    const row = rows[idx];
+    const account = OFFICIAL_ACCOUNTS.find((a) => a.code === row.accountCode);
+    if (!account) continue;
+
+    const debtorId = `deb_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
+      /[^a-zA-Z0-9_-]/g,
+      '_'
+    );
+    const amount = Math.max(0, Number(row.amount) || 0);
+    const effectivePaid = canRecordPay
+      ? Math.max(0, Math.min(amount, Number(row.paidAmount) || 0))
+      : 0;
+    const balance = Number((amount - effectivePaid).toFixed(2));
+    const status: DebtorStatus =
+      balance <= 0 && amount > 0 ? 'paid' : effectivePaid > 0 ? 'partial' : 'pending';
+    const fiscalMonth = row.recordDate.slice(0, 7);
+
+    const docNumber = clampStr(row.docNumber || `AR-${idx + 1}`, 60);
+    const accountName = clampStr(account.name, 200);
+    const debtorName = clampStr(row.debtorName || account.name, 200);
+    const hnOrRef = clampStr(row.hnOrRef, 100);
+    const note = clampStr(row.note, 300);
+
+    const debtorData: Record<string, unknown> = {
+      docNumber,
+      recordDate: row.recordDate,
+      fiscalMonth,
+      accountCode: account.code,
+      accountName,
+      groupCode: account.groupCode,
+      debtorName,
+      hnOrRef,
+      amount,
+      paidAmount: effectivePaid,
+      balance,
+      status,
+      dueDate: row.dueDate || '',
+      note,
+      attachmentCount: 0,
+      createdBy: user.uid,
+      createdByName: clampStr(user.displayName, 120),
+      createdAt: serverTimestamp(),
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+
+    const debtorPreview: DebtorRecord = {
+      id: debtorId,
+      docNumber,
+      recordDate: row.recordDate,
+      fiscalMonth,
+      accountCode: account.code,
+      accountName,
+      groupCode: account.groupCode,
+      debtorName,
+      hnOrRef,
+      amount,
+      paidAmount: effectivePaid,
+      balance,
+      status,
+      dueDate: row.dueDate || '',
+      note,
+      attachmentCount: 0,
+      createdBy: user.uid,
+      createdByName: clampStr(user.displayName, 120),
+      updatedBy: user.uid,
+    };
+
+    let paymentData: { id: string; data: Record<string, unknown>; preview: PaymentRecord } | undefined;
+    if (effectivePaid > 0) {
+      const payId = `pay_imp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`.replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
+      const receiptNumber = clampStr(row.receiptNumber || `RC-${idx + 1}`, 80);
+      const paymentMethod = clampStr(row.paymentMethod || 'โอนผ่านธนาคาร (KTB)', 80);
+      const payNote = clampStr('รับชำระพร้อมนำเข้าไฟล์ทะเบียนคุมลูกหนี้', 300);
+      paymentData = {
+        id: payId,
+        data: {
+          debtorId,
+          docNumber,
+          accountCode: account.code,
+          accountName,
+          debtorName,
+          paymentDate: row.recordDate,
+          fiscalMonth,
+          amount: effectivePaid,
+          receiptNumber,
+          paymentMethod,
+          note: payNote,
+          recordedBy: user.uid,
+          recordedByName: clampStr(user.displayName, 120),
+          createdAt: serverTimestamp(),
+        },
+        preview: {
+          id: payId,
+          debtorId,
+          docNumber,
+          accountCode: account.code,
+          accountName,
+          debtorName,
+          paymentDate: row.recordDate,
+          fiscalMonth,
+          amount: effectivePaid,
+          receiptNumber,
+          paymentMethod,
+          note: payNote,
+          recordedBy: user.uid,
+          recordedByName: clampStr(user.displayName, 120),
+        },
+      };
+    }
+
+    prepared.push({
+      debtorId,
+      debtorData,
+      debtorPreview,
+      paymentData,
+      accountCode: account.code,
+    });
+  }
+
+  let createdCount = 0;
+  let paymentCount = 0;
+  const touchedCodes = Array.from(new Set(prepared.map((p) => p.accountCode)));
+
+  // Step 1: Create debtor documents in safe chunks
+  const DEBTOR_CHUNK = 20;
+  for (let i = 0; i < prepared.length; i += DEBTOR_CHUNK) {
+    const chunk = prepared.slice(i, i + DEBTOR_CHUNK);
+    const batch = writeBatch(db);
+    chunk.forEach((item) => {
+      batch.set(doc(db, 'debtors', item.debtorId), item.debtorData);
+    });
+    try {
+      await batch.commit();
+      createdCount += chunk.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'debtors/file_import');
+    }
+  }
+
+  // Step 2: Create linked payment receipts in chunks of 6 (stays within Firestore 20 cross-doc rule lookup limit)
+  const pendingPayments = prepared.filter((p) => p.paymentData);
+  const PAY_CHUNK = 6;
+  for (let i = 0; i < pendingPayments.length; i += PAY_CHUNK) {
+    const chunk = pendingPayments.slice(i, i + PAY_CHUNK);
+    const batch = writeBatch(db);
+    chunk.forEach((item) => {
+      if (!item.paymentData) return;
+      batch.update(doc(db, 'debtors', item.debtorId), {
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'payments', item.paymentData.id), item.paymentData.data);
+    });
+    try {
+      await batch.commit();
+      paymentCount += chunk.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'payments/file_import');
+    }
+  }
+
+  return {
+    createdCount,
+    paymentCount,
+    touchedCodes,
+    createdDebtors: prepared.map((p) => p.debtorPreview),
+    createdPayments: pendingPayments.map((p) => p.paymentData!.preview),
+  };
 }
 
 export function buildPaymentsQuery(limitCount = 200) {

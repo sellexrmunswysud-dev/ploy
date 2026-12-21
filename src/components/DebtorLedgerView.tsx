@@ -4,6 +4,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileSpreadsheet,
   FileText,
   Layers,
   Link2,
@@ -22,11 +23,11 @@ import {
   GROUP_1_LABEL,
   GROUP_2_LABEL,
   OFFICIAL_ACCOUNTS,
-  OFFICIAL_OCT69_PDF_NAME,
-  OFFICIAL_OCT69_PDF_URL,
   PAYMENT_METHODS,
   resolvePublicAssetUrl,
 } from '../data/officialAccounts';
+import { ImportLedgerModal } from './ImportLedgerModal';
+import { MonthlyAttachmentRevenueModal } from './MonthlyAttachmentRevenueModal';
 import {
   addDebtorAttachment,
   createDebtor,
@@ -134,9 +135,10 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
   const [deletingDebtor, setDeletingDebtor] = useState<DebtorRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  // Official Oct 2569 PDF Import & Source Viewer state
+  // Official Oct 2569 PDF Import, Monthly File Import & Monthly Attachment/Revenue Viewer state
   const [importingOct69, setImportingOct69] = useState(false);
   const [showSourcePdfModal, setShowSourcePdfModal] = useState(false);
+  const [importModalMonth, setImportModalMonth] = useState<string | null>(null);
 
   const missingOct69Count = useMemo(() => getMissingOct69Accounts(debtors).length, [debtors]);
   const missingOct69AttachmentCount = useMemo(
@@ -165,7 +167,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
       debtors,
       payments,
       selectedMonth: monthFilter,
-      mode: 'official_plus_live',
+      mode: 'live_only',
     });
   }, [debtors, payments, monthFilter]);
 
@@ -729,7 +731,7 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
           >
             <FileText className="w-4 h-4 text-rose-600 dark:text-rose-400" />
-            <span>ดูไฟล์แนบ ต.ค. 69</span>
+            <span>ดูไฟล์แนบและรายได้เดือน</span>
           </button>
           {permissions.canExportReport && (
             <button
@@ -739,6 +741,18 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
             >
               <Download className="w-4 h-4" />
               <span>ส่งออก CSV</span>
+            </button>
+          )}
+          {permissions.canCreateDebtor && (
+            <button
+              type="button"
+              onClick={() =>
+                setImportModalMonth(monthFilter !== 'all' ? monthFilter : selectedMonth)
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>นำเข้าไฟล์ทะเบียนคุมลูกหนี้</span>
             </button>
           )}
           {permissions.canManageAttachments && (
@@ -1937,46 +1951,60 @@ export const DebtorLedgerView: React.FC<DebtorLedgerViewProps> = ({
         </div>
       )}
 
-      {/* Modal 5: Original October 2569 PDF Viewer */}
+      {/* Modal 5: Monthly Attachments & Revenue Viewer (All 12 Months) */}
       {showSourcePdfModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-5xl w-full p-5 sm:p-6 flex flex-col max-h-[90vh]">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800 gap-3">
-              <div className="min-w-0">
-                <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
-                  ไฟล์เอกสารต้นฉบับ: {OFFICIAL_OCT69_PDF_NAME}
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  รายงานสรุปการเรียกเก็บลูกหนี้และยอดคงเหลือลูกหนี้แต่ละสิทธิ ประจำเดือนตุลาคม 2569
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={resolvePublicAssetUrl(OFFICIAL_OCT69_PDF_URL)}
-                  download={OFFICIAL_OCT69_PDF_NAME}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>ดาวน์โหลด PDF</span>
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setShowSourcePdfModal(false)}
-                  className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-            <div className="mt-4 flex-1 min-h-[65vh]">
-              <iframe
-                src={resolvePublicAssetUrl(OFFICIAL_OCT69_PDF_URL)}
-                title={OFFICIAL_OCT69_PDF_NAME}
-                className="w-full h-full min-h-[65vh] rounded-lg border border-slate-200 dark:border-slate-700 bg-white"
-              />
-            </div>
-          </div>
-        </div>
+        <MonthlyAttachmentRevenueModal
+          initialMonth={monthFilter !== 'all' ? monthFilter : selectedMonth}
+          debtors={debtors}
+          payments={payments}
+          canCreateDebtor={permissions.canCreateDebtor}
+          onClose={() => setShowSourcePdfModal(false)}
+          onSelectMonthInLedger={(m) => {
+            setMonthFilter(m);
+            if (onSelectMonth) onSelectMonth(m);
+          }}
+          onOpenImportModal={(m) => {
+            setShowSourcePdfModal(false);
+            setImportModalMonth(m);
+          }}
+        />
+      )}
+
+      {/* Modal 6: Import Debtor Ledger Spreadsheet (Excel / CSV) */}
+      {importModalMonth && (
+        <ImportLedgerModal
+          defaultMonth={importModalMonth}
+          currentUser={currentUser}
+          existingMonths={[
+            ...debtors.map((d) => d.fiscalMonth),
+            ...payments.map((p) => p.fiscalMonth),
+          ]}
+          onClose={() => setImportModalMonth(null)}
+          onImported={async ({
+            targetMonth,
+            createdCount,
+            paymentCount,
+            touchedCodes,
+            createdDebtors,
+            createdPayments,
+          }) => {
+            setImportModalMonth(null);
+            setMonthFilter(targetMonth);
+            if (onSelectMonth) onSelectMonth(targetMonth);
+            if (currentUser.role === 'admin' || currentUser.role === 'insurance_head') {
+              await syncAccountCodesToFirestore({
+                user: currentUser,
+                debtors: [...debtors, ...createdDebtors],
+                payments: [...payments, ...createdPayments],
+                accountCodes: touchedCodes,
+              });
+            }
+            setFeedback({
+              type: 'ok',
+              msg: `นำเข้าไฟล์ทะเบียนคุมลูกหนี้ประจำเดือน ${formatThaiMonth(targetMonth)} สำเร็จ (${createdCount} รายการ${paymentCount > 0 ? `, รับชำระ ${paymentCount} รายการ` : ''}) และปรับผังบัญชีอัตโนมัติแล้ว`,
+            });
+          }}
+        />
       )}
     </div>
   );

@@ -51,15 +51,24 @@ OFFICIAL_ACCOUNTS.forEach((acc) => {
 });
 
 /**
+ * Returns the opening-balance portion embedded inside a real imported `deb_oct69_*` Firestore record.
+ * Non-seeded records return 0.
+ */
+export function getDebtorOpeningPart(debtor: DebtorRecord): number {
+  const origSeedAcc = OFFICIAL_BY_SEED_ID.get(debtor.id);
+  if (origSeedAcc) {
+    return Math.max(0, Math.min(Number(debtor.amount || 0), origSeedAcc.openingBalanceSep2569));
+  }
+  return 0;
+}
+
+/**
  * Returns the portion of a debtor's `amount` that counts as new debt movement
  * (excluding the September 30, 2569 opening balance already baked into `deb_oct69_*` imports).
  */
 export function getEffectiveDebtorNewAmount(debtor: DebtorRecord): number {
-  const origSeedAcc = OFFICIAL_BY_SEED_ID.get(debtor.id);
-  if (origSeedAcc) {
-    return Number((debtor.amount - origSeedAcc.openingBalanceSep2569).toFixed(2));
-  }
-  return Number(debtor.amount || 0);
+  const openingPart = getDebtorOpeningPart(debtor);
+  return Number((Number(debtor.amount || 0) - openingPart).toFixed(2));
 }
 
 function sumTotals(list: ComputedAccountRow[]): ChartOfAccountsTotals {
@@ -87,13 +96,15 @@ function sumTotals(list: ComputedAccountRow[]): ChartOfAccountsTotals {
   );
 }
 
+export type ChartCalculationMode = 'live_only' | 'live_carry_forward';
+
 export function computeChartOfAccounts(params: {
   debtors: DebtorRecord[];
   payments: PaymentRecord[];
   selectedMonth: string; // 'YYYY-MM' or 'all'
-  mode?: 'official_plus_live' | 'live_only';
+  mode?: ChartCalculationMode;
 }): ChartOfAccountsResult {
-  const { debtors, payments, selectedMonth, mode = 'official_plus_live' } = params;
+  const { debtors, payments, selectedMonth, mode = 'live_only' } = params;
   const isAllMonths = selectedMonth === 'all';
 
   const activeDebtors = debtors.filter((d) => d.status !== 'cancelled');
@@ -102,13 +113,9 @@ export function computeChartOfAccounts(params: {
 
   // Ignore orphan payments left behind when a debtor is deleted by a non-finance/non-admin role
   const validPayments = payments.filter((p) => {
-    if (debtors.length === 0) return true;
+    if (debtors.length === 0) return false;
     return activeDebtorIds.has(p.debtorId);
   });
-
-  // Only fall back to hardcoded PDF October numbers when no Oct 69 records have been imported into Firestore yet.
-  // Once imported, live debtors/payments are the single source of truth so edits/deletes immediately update the chart of accounts.
-  const useStaticPdfBaseline = mode === 'official_plus_live' && !hasSeededOct69InLive;
 
   const rows: ComputedAccountRow[] = OFFICIAL_ACCOUNTS.map((acc) => {
     const accDebtors = activeDebtors.filter((d) => d.accountCode === acc.code);
@@ -121,62 +128,21 @@ export function computeChartOfAccounts(params: {
       ? accPayments
       : accPayments.filter((p) => p.fiscalMonth === selectedMonth);
 
-    let opening = acc.openingBalanceSep2569;
-    let monthlyNew = 0;
-    let monthlyPaid = 0;
+    // Strictly derived from real Firestore documents — no static hardcoded PDF fallbacks
+    let opening = 0;
+    const monthlyNew = monthDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
+    const monthlyPaid = monthPayments.reduce((s, p) => s + p.amount, 0);
 
-    if (useStaticPdfBaseline) {
-      if (isAllMonths) {
-        opening = acc.openingBalanceSep2569;
-        monthlyNew = acc.pdfOctNew + accDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid = acc.pdfOctPaid + accPayments.reduce((s, p) => s + p.amount, 0);
-      } else if (selectedMonth === '2026-10') {
-        opening = acc.openingBalanceSep2569;
-        monthlyNew =
-          acc.pdfOctNew +
-          accDebtors
-            .filter((d) => d.fiscalMonth === '2026-10')
-            .reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid =
-          acc.pdfOctPaid +
-          accPayments
-            .filter((p) => p.fiscalMonth === '2026-10')
-            .reduce((s, p) => s + p.amount, 0);
-      } else if (selectedMonth > '2026-10') {
-        const prevDebtors = accDebtors.filter((d) => d.fiscalMonth < selectedMonth);
-        const prevPayments = accPayments.filter((p) => p.fiscalMonth < selectedMonth);
-        opening =
-          acc.pdfOctClosing +
-          prevDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0) -
-          prevPayments.reduce((s, p) => s + p.amount, 0);
-        monthlyNew = monthDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid = monthPayments.reduce((s, p) => s + p.amount, 0);
-      } else {
-        const prevDebtors = accDebtors.filter((d) => d.fiscalMonth < selectedMonth);
-        const prevPayments = accPayments.filter((p) => p.fiscalMonth < selectedMonth);
-        opening =
-          acc.openingBalanceSep2569 +
-          prevDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0) -
-          prevPayments.reduce((s, p) => s + p.amount, 0);
-        monthlyNew = monthDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid = monthPayments.reduce((s, p) => s + p.amount, 0);
-      }
+    if (mode === 'live_carry_forward' && !isAllMonths) {
+      const prevDebtors = accDebtors.filter((d) => d.fiscalMonth < selectedMonth);
+      const prevPayments = accPayments.filter((p) => p.fiscalMonth < selectedMonth);
+      const prevClosing =
+        prevDebtors.reduce((s, d) => s + Number(d.amount || 0), 0) -
+        prevPayments.reduce((s, p) => s + p.amount, 0);
+      opening = prevClosing + monthDebtors.reduce((s, d) => s + getDebtorOpeningPart(d), 0);
     } else {
-      // Live single source of truth from Firestore
-      if (isAllMonths) {
-        opening = acc.openingBalanceSep2569;
-        monthlyNew = accDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid = accPayments.reduce((s, p) => s + p.amount, 0);
-      } else {
-        const prevDebtors = accDebtors.filter((d) => d.fiscalMonth < selectedMonth);
-        const prevPayments = accPayments.filter((p) => p.fiscalMonth < selectedMonth);
-        opening =
-          acc.openingBalanceSep2569 +
-          prevDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0) -
-          prevPayments.reduce((s, p) => s + p.amount, 0);
-        monthlyNew = monthDebtors.reduce((s, d) => s + getEffectiveDebtorNewAmount(d), 0);
-        monthlyPaid = monthPayments.reduce((s, p) => s + p.amount, 0);
-      }
+      // live_only: strictly records that actually exist in the selected month (empty months stay 0.00)
+      opening = monthDebtors.reduce((s, d) => s + getDebtorOpeningPart(d), 0);
     }
 
     const closing = Number((opening + monthlyNew - monthlyPaid).toFixed(2));
